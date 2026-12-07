@@ -271,6 +271,14 @@ impl App {
                     .small()
                     .color(egui::Color32::GRAY),
             );
+            ui.checkbox(
+                &mut self.settings.temporal_enabled,
+                "Временной фильтр + адаптация порогов во время игры",
+            );
+            ui.add(
+                egui::Slider::new(&mut self.settings.temporal_new_conf_boost, 0.0..=0.4)
+                    .text("Доп. порог для новой цели"),
+            );
 
             ui.separator();
             ui.heading("Цель");
@@ -280,6 +288,11 @@ impl App {
                 ui.label("Класс тела:");
                 ui.add(egui::DragValue::new(&mut self.settings.body_class).range(0..=999));
             });
+            ui.label(
+                egui::RichText::new("Модель test_v16i_b: 0 = голова, 1 = тело/броня")
+                    .small()
+                    .color(egui::Color32::GRAY),
+            );
             ui.checkbox(&mut self.settings.prefer_head, "Приоритет головы");
             ui.add(egui::Slider::new(&mut self.settings.body_y_offset, -0.5..=0.5).text("Смещение точки по телу"));
             ui.add(egui::Slider::new(&mut self.settings.fov_percent, 5.0..=100.0).text("FOV, % экрана"));

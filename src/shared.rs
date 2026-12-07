@@ -80,6 +80,10 @@ pub struct Settings {
     pub max_box_height_percent: f32,
     pub min_box_aspect: f32, // width / height
     pub max_box_aspect: f32,
+    // Online adaptation: reject one-frame flashes and learn which classes
+    // produce them, raising their effective threshold while playing.
+    pub temporal_enabled: bool,
+    pub temporal_new_conf_boost: f32,
 
     // Target selection
     pub head_class: usize,
@@ -118,8 +122,11 @@ impl Default for Settings {
             max_box_height_percent: 80.0,
             min_box_aspect: 0.15,
             max_box_aspect: 1.5,
-            head_class: 1,
-            body_class: 0,
+            temporal_enabled: true,
+            temporal_new_conf_boost: 0.2,
+            // test_v16i_b dataset: class 0 = head, class 1 = body/armor.
+            head_class: 0,
+            body_class: 1,
             prefer_head: true,
             body_y_offset: 0.0,
             fov_percent: 35.0,

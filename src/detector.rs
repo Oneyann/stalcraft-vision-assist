@@ -31,6 +31,10 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
     let mut loaded_path = String::new();
     let mut loaded_generation = 0u64;
     let mut last_error = String::new();
+    // Previous frame's boxes plus a per-class "how often this class flashes
+    // for a single frame" estimate. This is what adapts while playing.
+    let mut history: Vec<Detection> = Vec::new();
+    let mut class_noise: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
 
     while !shared.is_exiting() {
         let settings = shared.settings_snapshot();
@@ -99,6 +103,12 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
         match infer(m, data, map, in_w, in_h, &settings, frame.width, frame.height) {
             Ok(detections) => {
                 let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+                let mut detections = detections;
+                let before = detections.items.clone();
+                if settings.temporal_enabled {
+                    temporal_filter(&mut detections.items, &settings, &history, &mut class_noise);
+                }
+                history = before;
                 let count = detections.items.len();
                 *shared.detections.lock().unwrap() = Some(detections);
                 shared.set_stats(|s| {
@@ -254,6 +264,45 @@ fn filter_detections(detections: &mut Vec<Detection>, settings: &crate::shared::
         }
         true
     });
+}
+
+/// Temporal consistency plus a small online adaptation.
+///
+/// A real player stays in roughly the same place for several frames; a false
+/// positive usually flashes once. Such flashes are either dropped or required
+/// to be much more confident. The per-class `noise` estimate grows when a
+/// class keeps producing one-frame flashes, so its threshold rises on its own
+/// while the program is used - no weight updates, no retraining.
+fn temporal_filter(
+    detections: &mut Vec<Detection>,
+    settings: &crate::shared::Settings,
+    history: &[Detection],
+    noise: &mut std::collections::HashMap<usize, f32>,
+) {
+    const MATCH_DIST: f32 = 80.0;
+    let mut keep = Vec::with_capacity(detections.len());
+    for d in detections.iter() {
+        let (cx, cy) = d.center();
+        let persistent = history.iter().any(|p| {
+            if p.class != d.class {
+                return false;
+            }
+            let (px, py) = p.center();
+            (px - cx).hypot(py - cy) < MATCH_DIST
+        });
+        let entry = noise.entry(d.class).or_insert(0.0);
+        *entry += 0.1 * ((if persistent { 0.0 } else { 1.0 }) - *entry);
+        let level = (*entry).clamp(0.0, 1.0);
+        let threshold = if persistent {
+            settings.confidence + 0.1 * level
+        } else {
+            settings.confidence + settings.temporal_new_conf_boost + 0.2 * level
+        };
+        if d.confidence > threshold {
+            keep.push(*d);
+        }
+    }
+    *detections = keep;
 }
 
 fn decode_sunpoint(
