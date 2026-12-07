@@ -35,6 +35,7 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
     // for a single frame" estimate. This is what adapts while playing.
     let mut history: Vec<Detection> = Vec::new();
     let mut class_noise: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+    let mut last_collect = Instant::now() - Duration::from_secs(10);
 
     while !shared.is_exiting() {
         let settings = shared.settings_snapshot();
@@ -107,6 +108,33 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
                 let before = detections.items.clone();
                 if settings.temporal_enabled {
                     temporal_filter(&mut detections.items, &settings, &history, &mut class_noise);
+                }
+                // Data collection for retraining. F4 always saves, automatic
+                // mode only saves borderline frames: uncertain boxes or boxes
+                // the temporal filter just dropped.
+                let manual = shared
+                    .collect_snapshot
+                    .swap(false, std::sync::atomic::Ordering::Relaxed);
+                let uncertain = before
+                    .iter()
+                    .any(|d| d.confidence < settings.confidence + 0.25);
+                let dropped = before.len() != detections.items.len();
+                let interesting = !before.is_empty() && (uncertain || dropped);
+                if manual
+                    || (settings.collect_enabled
+                        && interesting
+                        && last_collect.elapsed() > Duration::from_millis(700))
+                {
+                    last_collect = Instant::now();
+                    let dir = settings.collect_dir.clone();
+                    let rgba = frame.rgba.clone();
+                    let (w, h) = (frame.width, frame.height);
+                    let items = before.clone();
+                    std::thread::spawn(move || {
+                        if let Err(err) = save_sample(&dir, &rgba, w, h, &items) {
+                            eprintln!("[collect] {err}");
+                        }
+                    });
                 }
                 history = before;
                 let count = detections.items.len();
@@ -303,6 +331,43 @@ fn temporal_filter(
         }
     }
     *detections = keep;
+}
+
+/// Write one PNG plus a YOLO label file. An empty label file is a valid
+/// negative example, which is exactly what helps against false positives.
+fn save_sample(dir: &str, rgba: &[u8], w: u32, h: u32, items: &[Detection]) -> Result<(), String> {
+    let root = std::path::Path::new(dir);
+    let images = root.join("images");
+    let labels = root.join("labels");
+    std::fs::create_dir_all(&images).map_err(|e| format!("mkdir images: {e}"))?;
+    std::fs::create_dir_all(&labels).map_err(|e| format!("mkdir labels: {e}"))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let name = format!("sva_{stamp}");
+    image::save_buffer(
+        images.join(format!("{name}.png")),
+        rgba,
+        w,
+        h,
+        image::ColorType::Rgba8,
+    )
+    .map_err(|e| format!("png: {e}"))?;
+    let mut text = String::new();
+    for d in items {
+        let (cx, cy) = d.center();
+        text.push_str(&format!(
+            "{} {:.6} {:.6} {:.6} {:.6}\n",
+            d.class,
+            cx / w as f32,
+            cy / h as f32,
+            d.w / w as f32,
+            d.h / h as f32
+        ));
+    }
+    std::fs::write(labels.join(format!("{name}.txt")), text).map_err(|e| format!("label: {e}"))?;
+    Ok(())
 }
 
 fn decode_sunpoint(

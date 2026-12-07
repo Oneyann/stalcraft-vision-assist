@@ -3782,6 +3782,7 @@ name = "stalcraft_vision_assist"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "image",
  "ort",
  "rfd",
  "windows 0.101.0",

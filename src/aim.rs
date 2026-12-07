@@ -12,6 +12,7 @@ const MOUSEEVENTF_MOVE: u32 = 0x0001;
 const VK_LBUTTON: i32 = 0x01;
 const VK_F2: i32 = 0x71;
 const VK_F3: i32 = 0x72;
+const VK_F4: i32 = 0x73;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -57,6 +58,7 @@ fn run(shared: Arc<Shared>) {
     let mut wind = WindMouse::new();
     let mut prev_f2 = false;
     let mut prev_f3 = false;
+    let mut prev_f4 = false;
     let mut state = AimState::new();
 
     // Diagnostic trace: one row per published detection. Located next to the
@@ -89,6 +91,12 @@ fn run(shared: Arc<Shared>) {
             shared.paused.store(!paused, Ordering::Relaxed);
         }
         prev_f3 = f3;
+
+        let f4 = key_down(VK_F4);
+        if f4 && !prev_f4 {
+            shared.collect_snapshot.store(true, Ordering::Relaxed);
+        }
+        prev_f4 = f4;
 
         let settings = shared.settings_snapshot();
         let running = shared.running.load(Ordering::Relaxed);

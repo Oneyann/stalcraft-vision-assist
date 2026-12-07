@@ -230,6 +230,18 @@ impl App {
             }
             ui.add(egui::Slider::new(&mut self.settings.capture_fps, 5..=240).text("FPS захвата"));
             ui.checkbox(&mut self.settings.overlay_enabled, "Оверлей поверх экрана (отладка)");
+            ui.checkbox(
+                &mut self.settings.collect_enabled,
+                "Собирать спорные кадры для дообучения",
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "F4 - сохранить кадр вручную → {}",
+                    self.settings.collect_dir
+                ))
+                .small()
+                .color(egui::Color32::GRAY),
+            );
             ui.label(
                 egui::RichText::new("Игра должна быть в оконном/безрамочном режиме")
                     .small()
@@ -331,7 +343,7 @@ impl App {
 
             ui.separator();
             ui.label(
-                egui::RichText::new("ЛКМ - выстрел и наведение · F2 - выход · F3 - пауза")
+                egui::RichText::new("ЛКМ - выстрел и наведение · F2 - выход · F3 - пауза · F4 - сохранить кадр")
                     .small()
                     .color(egui::Color32::GRAY),
             );

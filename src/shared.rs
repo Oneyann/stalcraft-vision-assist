@@ -68,6 +68,8 @@ pub struct Settings {
     pub capture_fps: u32,
     pub lead_ms: f32, // shoot where the target will be after this latency
     pub overlay_enabled: bool, // debug overlay drawn on top of the screen
+    pub collect_enabled: bool, // auto-save borderline frames for retraining
+    pub collect_dir: String,
 
     // Detector
     pub confidence: f32,
@@ -113,6 +115,10 @@ impl Default for Settings {
             capture_fps: 60,
             lead_ms: 0.0,
             overlay_enabled: true,
+            collect_enabled: false,
+            collect_dir: std::env::var("USERPROFILE")
+                .map(|p| format!("{p}\\Desktop\\sva_dataset"))
+                .unwrap_or_else(|_| "sva_dataset".to_string()),
             confidence: 0.35,
             nms: 0.45,
             max_detections: 50,
@@ -223,6 +229,7 @@ pub struct Shared {
     pub running: AtomicBool,
     pub paused: AtomicBool,
     pub exit: AtomicBool,
+    pub collect_snapshot: AtomicBool, // F4: save the current frame manually
 }
 
 impl Shared {
@@ -237,6 +244,7 @@ impl Shared {
             running: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             exit: AtomicBool::new(false),
+            collect_snapshot: AtomicBool::new(false),
         })
     }
 
