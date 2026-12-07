@@ -130,6 +130,17 @@ impl App {
                 },
             );
 
+            ui.separator();
+            ui.label(format!(
+                "ошибка {:.0},{:.0} · счётчики {:.0},{:.0} · кадр {:.0}мс{}",
+                stats.aim_error.0,
+                stats.aim_error.1,
+                stats.aim_sent.0,
+                stats.aim_sent.1,
+                stats.aim_age_ms,
+                if stats.firing { " · ОГОНЬ" } else { "" },
+            ));
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Выход (F2)").clicked() {
                     self.shared.exit.store(true, Ordering::Relaxed);

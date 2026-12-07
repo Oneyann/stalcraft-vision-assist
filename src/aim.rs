@@ -1,12 +1,15 @@
 // Aiming worker: picks a target from the latest detections, smooths the
 // movement (wind mouse or linear) and sends relative mouse input via Win32.
 use crate::shared::{Settings, Shared, WINDOW_TITLE};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const INPUT_MOUSE: u32 = 0;
 const MOUSEEVENTF_MOVE: u32 = 0x0001;
+const VK_LBUTTON: i32 = 0x01;
 const VK_RBUTTON: i32 = 0x02;
 const VK_F2: i32 = 0x71;
 const VK_F3: i32 = 0x72;
@@ -57,6 +60,23 @@ fn run(shared: Arc<Shared>) {
     let mut prev_f3 = false;
     let mut state = AimState::new();
 
+    // Diagnostic trace: one row per published detection. Located next to the
+    // other temporary files so it is easy to find and send.
+    let trace_path = std::env::temp_dir().join("sva_aim_trace.csv");
+    let mut trace: Option<File> = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&trace_path)
+        .ok();
+    if let Some(file) = trace.as_mut() {
+        let _ = writeln!(
+            file,
+            "t_ms,age_ms,lmb,det,tx,ty,aim_x,aim_y,err_x,err_y,sent_prev_x,sent_prev_y,infer_ms,cap_fps"
+        );
+    }
+    let mut last_logged: Option<Instant> = None;
+    let trace_start = Instant::now();
+
     while !shared.is_exiting() {
         let f2 = key_down(VK_F2);
         if f2 && !prev_f2 {
@@ -75,6 +95,7 @@ fn run(shared: Arc<Shared>) {
         let running = shared.running.load(Ordering::Relaxed);
         let paused = shared.paused.load(Ordering::Relaxed);
         let rmb = key_down(VK_RBUTTON);
+        let lmb = key_down(VK_LBUTTON);
         let ours = foreground_is_ours() && !settings.aim_in_active_window;
 
         let now = Instant::now();
@@ -84,6 +105,14 @@ fn run(shared: Arc<Shared>) {
         } else {
             None
         };
+        // Counts accumulated for the previous detection before the fresh
+        // detection resets the budget: this is what the game actually saw.
+        let sent_before = state.sent;
+        let trace_pub = candidate.as_ref().map(|(_, _, _, published)| *published);
+        let trace_det = candidate
+            .as_ref()
+            .map(|(x, y, _, _)| (*x, *y))
+            .unwrap_or((0.0, 0.0));
 
         let (frame_w, frame_h) = {
             let stats = shared.stats.lock().unwrap();
@@ -103,6 +132,46 @@ fn run(shared: Arc<Shared>) {
         } else {
             None
         };
+
+        // One trace row per published detection.
+        if let Some(published) = trace_pub.filter(|p| last_logged != Some(*p)) {
+            last_logged = Some(published);
+            let (aim_x, aim_y, err_x, err_y) = match point {
+                Some((px, py)) => (px, py, px - cx, py - cy),
+                None => (cx, cy, 0.0, 0.0),
+            };
+            let age_ms = published.elapsed().as_secs_f64() * 1000.0;
+            let (infer_ms, cap_fps) = {
+                let s = shared.stats.lock().unwrap();
+                (s.infer_ms, s.capture_fps)
+            };
+            if let Some(file) = trace.as_mut() {
+                let _ = writeln!(
+                    file,
+                    "{:.0},{:.1},{},{},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.1},{:.0}",
+                    trace_start.elapsed().as_secs_f64() * 1000.0,
+                    age_ms,
+                    lmb as u8,
+                    active as u8,
+                    trace_det.0,
+                    trace_det.1,
+                    aim_x,
+                    aim_y,
+                    err_x,
+                    err_y,
+                    sent_before.0,
+                    sent_before.1,
+                    infer_ms,
+                    cap_fps,
+                );
+            }
+            shared.set_stats(|s| {
+                s.aim_error = (err_x as f32, err_y as f32);
+                s.aim_sent = (sent_before.0 as f32, sent_before.1 as f32);
+                s.aim_age_ms = age_ms as f32;
+                s.firing = lmb;
+            });
+        }
 
         let status = if !running {
             "выключено"

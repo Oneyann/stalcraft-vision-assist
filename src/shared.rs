@@ -134,6 +134,11 @@ pub struct Stats {
     pub target: Option<(f32, f32)>,
     pub frame_size: (u32, u32),
     pub capture_error: String,
+    // Diagnostic values for the live interface and the CSV trace.
+    pub aim_error: (f32, f32),
+    pub aim_sent: (f32, f32),
+    pub aim_age_ms: f32,
+    pub firing: bool,
 }
 
 #[derive(Clone)]
