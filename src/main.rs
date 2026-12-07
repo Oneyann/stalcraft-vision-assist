@@ -271,7 +271,10 @@ impl App {
                 ui.add(egui::Slider::new(&mut self.settings.wind_d, 1.0..=50.0).text("D"));
             } else {
                 ui.add(egui::Slider::new(&mut self.settings.aim_speed, 0.05..=2.0).text("Скорость"));
-                ui.add(egui::Slider::new(&mut self.settings.max_step, 1.0..=50.0).text("Макс. шаг"));
+                ui.add(
+                    egui::Slider::new(&mut self.settings.max_step, 1.0..=20.0)
+                        .text("Лимит за кадр"),
+                );
             }
 
             ui.separator();

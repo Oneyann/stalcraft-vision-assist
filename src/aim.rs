@@ -195,32 +195,59 @@ fn run(shared: Arc<Shared>) {
                 // Deadzone: detector jitter around the target must not
                 // wiggle the mouse.
                 if ex * ex + ey * ey >= 10.0 * 10.0 {
-                    // Small proportional steps only: the per-tick step is
-                    // capped, so the view can never be flung even when the
-                    // game's sensitivity is unknown.
-                    let rx = ex - state.sent.0;
-                    let ry = ey - state.sent.1;
-                    if rx * rx + ry * ry >= 4.0 {
-                        let (mx, my) = if settings.wind_enabled {
-                            wind.step(
-                                rx,
-                                ry,
-                                &WindParams {
-                                    g: settings.wind_g,
-                                    w: settings.wind_w,
-                                    m: settings.wind_m,
-                                    d: settings.wind_d,
-                                },
-                            )
-                        } else {
-                            linear_step(rx, ry, settings.aim_speed as f64, settings.max_step as f64)
-                        };
-                        if mx != 0 || my != 0 {
-                            if send_move(mx, my) {
-                                state.sent.0 += mx as f64;
-                                state.sent.1 += my as f64;
-                            } else {
-                                set_aim_status(&shared, "SendInput отклонён");
+                    // The aim tick is 1 kHz, but a detection only arrives
+                    // every 30-50 ms. Spending the whole pixel error inside
+                    // one detection is what makes a delayed loop orbit: by
+                    // the time a fresh frame arrives the view has already
+                    // flown past the target. The limit is therefore PER
+                    // DETECTION, and the controller holds until the next
+                    // fresh frame instead of chasing a stale one.
+                    let budget = (settings.max_step as f64).clamp(1.0, 20.0);
+                    let used = state.sent.0.abs() + state.sent.1.abs();
+                    if used < budget {
+                        let allowed = budget - used;
+                        if allowed >= 1.0 {
+                            // While shooting: keep horizontal tracking but
+                            // make vertical corrections small and slow, so
+                            // recoil does not become a sharp up/down saw.
+                            let scale = if lmb { 0.15 } else { 1.0 };
+                            let rx = ex - state.sent.0;
+                            let ry = ey * scale - state.sent.1;
+                            let gate = if lmb { 1.0 } else { 4.0 };
+                            if rx * rx + ry * ry >= gate {
+                                let (mut mx, mut my) = if settings.wind_enabled {
+                                    wind.step(
+                                        rx,
+                                        ry,
+                                        &WindParams {
+                                            g: settings.wind_g,
+                                            w: settings.wind_w,
+                                            m: settings.wind_m,
+                                            d: settings.wind_d,
+                                        },
+                                    )
+                                } else {
+                                    linear_step(rx, ry, settings.aim_speed as f64, allowed)
+                                };
+                                // Enforce the per-detection budget also when
+                                // wind mouse is enabled.
+                                let len = (mx as f64).hypot(my as f64);
+                                if len > allowed {
+                                    let k = allowed / len;
+                                    mx = ((mx as f64) * k).round() as i32;
+                                    my = ((my as f64) * k).round() as i32;
+                                }
+                                if lmb {
+                                    my = my.clamp(-1, 1);
+                                }
+                                if mx != 0 || my != 0 {
+                                    if send_move(mx, my) {
+                                        state.sent.0 += mx as f64;
+                                        state.sent.1 += my as f64;
+                                    } else {
+                                        set_aim_status(&shared, "SendInput отклонён");
+                                    }
+                                }
                             }
                         }
                     }

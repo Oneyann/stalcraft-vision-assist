@@ -112,7 +112,7 @@ impl Default for Settings {
             fov_percent: 35.0,
             aim_in_active_window: false,
             aim_speed: 0.5,
-            max_step: 1.5,
+            max_step: 4.0,
             wind_enabled: false,
             wind_g: 9.0,
             wind_w: 0.0,
