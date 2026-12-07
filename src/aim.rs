@@ -113,34 +113,40 @@ fn run(shared: Arc<Shared>) {
                         state.smooth_to(tx, ty);
                     }
                     let (sx, sy) = state.smoothed.unwrap_or((tx, ty));
-                    // Target offset converted to mouse counts with the learned
-                    // sensitivity, minus the counts already sent for this
-                    // detection: this stops the aim from overshooting while
-                    // the next frame is being inferred.
-                    let want = ((sx as f64 - cx) / state.gain, (sy as f64 - cy) / state.gain);
-                    let rx = want.0 - state.sent.0;
-                    let ry = want.1 - state.sent.1;
-                    if rx * rx + ry * ry >= 4.0 {
-                        let (mx, my) = if settings.wind_enabled {
-                            wind.step(
-                                rx,
-                                ry,
-                                &WindParams {
-                                    g: settings.wind_g,
-                                    w: settings.wind_w,
-                                    m: settings.wind_m,
-                                    d: settings.wind_d,
-                                },
-                            )
-                        } else {
-                            linear_step(rx, ry, settings.aim_speed as f64, settings.max_step as f64)
-                        };
-                        if mx != 0 || my != 0 {
-                            if send_move(mx, my) {
-                                state.sent.0 += mx as f64;
-                                state.sent.1 += my as f64;
+                    let ex = sx as f64 - cx;
+                    let ey = sy as f64 - cy;
+                    // Deadzone: detector jitter around the target must not
+                    // wiggle the mouse.
+                    if ex * ex + ey * ey >= 12.0 * 12.0 {
+                        // Target offset converted to mouse counts with the learned
+                        // sensitivity, minus the counts already sent for this
+                        // detection: this stops the aim from overshooting while
+                        // the next frame is being inferred.
+                        let want = (ex / state.gain, ey / state.gain);
+                        let rx = want.0 - state.sent.0;
+                        let ry = want.1 - state.sent.1;
+                        if rx * rx + ry * ry >= 4.0 {
+                            let (mx, my) = if settings.wind_enabled {
+                                wind.step(
+                                    rx,
+                                    ry,
+                                    &WindParams {
+                                        g: settings.wind_g,
+                                        w: settings.wind_w,
+                                        m: settings.wind_m,
+                                        d: settings.wind_d,
+                                    },
+                                )
                             } else {
-                                set_aim_status(&shared, "SendInput отклонён");
+                                linear_step(rx, ry, settings.aim_speed as f64, settings.max_step as f64)
+                            };
+                            if mx != 0 || my != 0 {
+                                if send_move(mx, my) {
+                                    state.sent.0 += mx as f64;
+                                    state.sent.1 += my as f64;
+                                } else {
+                                    set_aim_status(&shared, "SendInput отклонён");
+                                }
                             }
                         }
                     }
@@ -188,7 +194,7 @@ fn pick_target(
     let rx = cx * fov;
     let ry = cy * fov;
 
-    let mut best: Option<(u8, u8, f32, f32, f32)> = None; // (priority, sticky, dist2, x, y)
+    let mut best: Option<(u8, u8, f32, f32, f32, f32)> = None; // (priority, sticky, sticky_d2, d2, x, y)
     for det in &set.items {
         if det.class != settings.head_class && det.class != settings.body_class {
             continue;
@@ -207,21 +213,22 @@ fn pick_target(
         } else {
             1u8
         };
-        // Keep the previous target between frames: without this the aim
-        // flips between equally plausible boxes and visibly jumps.
-        let sticky = match last {
-            Some((lx, ly)) => {
-                let d2 = (x - lx) * (x - lx) + (y - ly) * (y - ly);
-                if d2 <= 90.0 * 90.0 { 0u8 } else { 1u8 }
-            }
-            None => 1u8,
+        // Keep the previous target between frames and, among nearby boxes,
+        // prefer the one closest to it: ranking by distance to the screen
+        // centre flipped between overlapping boxes of the same player.
+        let sticky_d2 = match last {
+            Some((lx, ly)) => (x - lx) * (x - lx) + (y - ly) * (y - ly),
+            None => f32::MAX,
         };
+        let sticky = if sticky_d2 <= 90.0 * 90.0 { 0u8 } else { 1u8 };
         let dist2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-        if best.map_or(true, |(bp, bs, bd, _, _)| (priority, sticky, dist2) < (bp, bs, bd)) {
-            best = Some((priority, sticky, dist2, x, y));
+        if best.map_or(true, |(bp, bs, bsd, bd, _, _)| {
+            (priority, sticky, sticky_d2, dist2) < (bp, bs, bsd, bd)
+        }) {
+            best = Some((priority, sticky, sticky_d2, dist2, x, y));
         }
     }
-    best.map(|(_, _, _, x, y)| (x, y, set.published))
+    best.map(|(_, _, _, _, x, y)| (x, y, set.published))
 }
 
 /// Per-target aiming state: a smoothed aim point plus a learned estimate of
@@ -259,7 +266,7 @@ impl AimState {
                 let measured =
                     (shift.0 * self.sent.0 + shift.1 * self.sent.1) / (sent_len * sent_len);
                 if measured.is_finite() && measured > 0.02 {
-                    self.gain = (0.65 * self.gain + 0.35 * measured).clamp(0.1, 15.0);
+                    self.gain = (0.5 * self.gain + 0.5 * measured).clamp(0.25, 4.0);
                 }
             }
         }
@@ -269,7 +276,7 @@ impl AimState {
 
     fn smooth_to(&mut self, x: f32, y: f32) {
         self.smoothed = Some(match self.smoothed {
-            Some((px, py)) => (px + 0.6 * (x - px), py + 0.6 * (y - py)),
+            Some((px, py)) => (px + 0.35 * (x - px), py + 0.35 * (y - py)),
             None => (x, y),
         });
     }
@@ -420,6 +427,12 @@ impl WindMouse {
         }
         self.vx += self.wx + p.g * dx / dist;
         self.vy += self.wy + p.g * dy / dist;
+        // Drop momentum pointing away from the target: carrying it across a
+        // target flip is what makes the aim swing past and back.
+        if self.vx * dx + self.vy * dy < 0.0 {
+            self.vx = 0.0;
+            self.vy = 0.0;
+        }
         let speed = (self.vx * self.vx + self.vy * self.vy).sqrt();
         if speed > p.m {
             self.vx = self.vx / speed * p.m;

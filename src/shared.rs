@@ -116,7 +116,7 @@ impl Default for Settings {
             max_step: 6.0,
             wind_enabled: true,
             wind_g: 9.0,
-            wind_w: 3.0,
+            wind_w: 0.0,
             wind_m: 4.0,
             wind_d: 12.0,
         }
