@@ -294,7 +294,14 @@ impl App {
                 ui.add(egui::Slider::new(&mut self.settings.wind_m, 0.5..=30.0).text("M"));
                 ui.add(egui::Slider::new(&mut self.settings.wind_d, 1.0..=50.0).text("D"));
             } else {
-                ui.add(egui::Slider::new(&mut self.settings.aim_speed, 0.05..=2.0).text("Скорость"));
+                ui.add(
+                    egui::Slider::new(&mut self.settings.aim_speed, 0.05..=1.0)
+                        .text("Доля поправки за кадр"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.settings.deadzone_px, 4.0..=40.0)
+                        .text("Мёртвая зона, px"),
+                );
                 ui.add(
                     egui::Slider::new(&mut self.settings.max_step, 1.0..=60.0)
                         .text("Лимит за кадр"),

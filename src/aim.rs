@@ -195,7 +195,8 @@ fn run(shared: Arc<Shared>) {
                 let ey = py - cy;
                 // Deadzone: detector jitter around the target must not
                 // wiggle the mouse.
-                if ex * ex + ey * ey >= 10.0 * 10.0 {
+                let deadzone = settings.deadzone_px.max(2.0) as f64;
+                if ex * ex + ey * ey >= deadzone * deadzone {
                     // The aim tick is 1 kHz, but a detection only arrives
                     // every 30-50 ms. Spending the whole pixel error inside
                     // one detection is what makes a delayed loop orbit: by
@@ -211,10 +212,15 @@ fn run(shared: Arc<Shared>) {
                         // of sending it as one big jump per detection.
                         let tick_cap = allowed.min(settings.step_per_tick.max(0.5) as f64);
                         if tick_cap >= 1.0 {
-                            // Full correction on both axes while firing.
-                            let rx = ex - state.sent.0;
-                            let ry = ey - state.sent.1;
-                            if rx * rx + ry * ry >= 4.0 {
+                            // Correct only a fraction of the error per frame.
+                            // Trying to cancel the whole error against a
+                            // ~70 ms old measurement overshoots every frame,
+                            // and that is exactly what circles the crosshair
+                            // around the target.
+                            let gain = settings.aim_speed.clamp(0.05, 1.0) as f64;
+                            let rx = ex * gain - state.sent.0;
+                            let ry = ey * gain - state.sent.1;
+                            if rx * rx + ry * ry >= 1.0 {
                                 let (mut mx, mut my) = if settings.wind_enabled {
                                     wind.step(
                                         rx,
@@ -227,7 +233,7 @@ fn run(shared: Arc<Shared>) {
                                         },
                                     )
                                 } else {
-                                    linear_step(rx, ry, settings.aim_speed as f64, tick_cap)
+                                    linear_step(rx, ry, 1.0, tick_cap)
                                 };
                                 // Same per-tick limit for wind mouse.
                                 let len = (mx as f64).hypot(my as f64);

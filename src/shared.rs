@@ -90,7 +90,8 @@ pub struct Settings {
     pub aim_in_active_window: bool, // test mode: aim while our own window is focused
 
     // Movement
-    pub aim_speed: f32,
+    pub aim_speed: f32,         // fraction of the pixel error corrected per frame
+    pub deadzone_px: f32,       // stop correcting inside this radius
     pub max_step: f32,          // total counts allowed per detection frame
     pub step_per_tick: f32,     // counts per 1 ms tick: spreads the budget
     pub wind_enabled: bool,
@@ -123,7 +124,8 @@ impl Default for Settings {
             body_y_offset: 0.0,
             fov_percent: 35.0,
             aim_in_active_window: false,
-            aim_speed: 0.5,
+            aim_speed: 0.2,
+            deadzone_px: 16.0,
             max_step: 30.0,
             step_per_tick: 1.0,
             wind_enabled: false,
