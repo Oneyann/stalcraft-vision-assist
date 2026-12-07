@@ -66,6 +66,7 @@ pub struct Settings {
     pub monitor_index: usize,
     pub detection_size: u32, // used only when the model input is dynamic
     pub capture_fps: u32,
+    pub lead_ms: f32, // shoot where the target will be after this latency
     pub overlay_enabled: bool, // debug overlay drawn on top of the screen
 
     // Detector
@@ -102,8 +103,9 @@ impl Default for Settings {
         Self {
             model_path: String::new(),
             monitor_index: 0,
-            detection_size: 640,
+            detection_size: 480,
             capture_fps: 60,
+            lead_ms: 80.0,
             overlay_enabled: true,
             confidence: 0.35,
             nms: 0.45,
@@ -121,7 +123,7 @@ impl Default for Settings {
             fov_percent: 35.0,
             aim_in_active_window: false,
             aim_speed: 0.5,
-            max_step: 4.0,
+            max_step: 30.0,
             wind_enabled: false,
             wind_g: 9.0,
             wind_w: 0.0,

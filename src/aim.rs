@@ -99,9 +99,10 @@ fn run(shared: Arc<Shared>) {
         let ours = foreground_is_ours() && !settings.aim_in_active_window;
 
         let now = Instant::now();
+        let lead_seconds = settings.lead_ms.max(0.0) as f64 / 1000.0;
         let active = running && !paused && lmb && !ours;
         let candidate = if active {
-            pick_target(&shared, &settings, state.predicted(now))
+            pick_target(&shared, &settings, state.predicted(now, lead_seconds))
         } else {
             None
         };
@@ -128,7 +129,7 @@ fn run(shared: Arc<Shared>) {
         }
 
         let point = if frame_w > 0 && frame_h > 0 {
-            state.aim_point(now)
+            state.aim_point(now, lead_seconds)
         } else {
             None
         };
@@ -323,32 +324,64 @@ fn pick_target(
     best.map(|(_, _, x, y, class)| (x, y, class, set.published))
 }
 
-/// A short-lived track of one target box: filtered position so that detector
-/// flicker and jitter do not translate into mouse movement.
+/// A short-lived track of one target box: filtered position plus a smoothed
+/// velocity, so the aim can lead a moving target instead of always chasing
+/// the frame that is already 60-80 ms old.
 struct Track {
     x: f64,
     y: f64,
+    raw_x: f64,
+    raw_y: f64,
+    vx: f64,
+    vy: f64,
     class: usize,
     last_seen: Instant,
 }
+
+/// Never lead by more than this many pixels: a noisy jump must not fling the
+/// crosshair away from the target.
+const MAX_LEAD: f64 = 80.0;
 
 impl Track {
     fn new(x: f32, y: f32, class: usize, now: Instant) -> Self {
         Self {
             x: x as f64,
             y: y as f64,
+            raw_x: x as f64,
+            raw_y: y as f64,
+            vx: 0.0,
+            vy: 0.0,
             class,
             last_seen: now,
         }
     }
 
-    fn predict(&self, _now: Instant) -> (f64, f64) {
-        (self.x, self.y)
+    fn predict(&self, lead_seconds: f64) -> (f64, f64) {
+        let mut lx = self.vx * lead_seconds;
+        let mut ly = self.vy * lead_seconds;
+        let len = lx.hypot(ly);
+        if len > MAX_LEAD {
+            lx *= MAX_LEAD / len;
+            ly *= MAX_LEAD / len;
+        }
+        (self.x + lx, self.y + ly)
     }
 
     fn update(&mut self, x: f32, y: f32, now: Instant) {
-        self.x += 0.5 * (x as f64 - self.x);
-        self.y += 0.5 * (y as f64 - self.y);
+        let dt = now
+            .duration_since(self.last_seen)
+            .as_secs_f64()
+            .clamp(0.001, 0.5);
+        let vx = (x as f64 - self.raw_x) / dt;
+        let vy = (y as f64 - self.raw_y) / dt;
+        self.vx += 0.45 * (vx - self.vx);
+        self.vy += 0.45 * (vy - self.vy);
+        self.raw_x = x as f64;
+        self.raw_y = y as f64;
+        // Lighter smoothing than before: a 0.5 factor added almost a whole
+        // detection interval of lag on a strafing target.
+        self.x += 0.65 * (x as f64 - self.x);
+        self.y += 0.65 * (y as f64 - self.y);
         self.last_seen = now;
     }
 }
@@ -372,15 +405,15 @@ impl AimState {
         }
     }
 
-    fn predicted(&self, now: Instant) -> Option<(f64, f64)> {
+    fn predicted(&self, now: Instant, lead_seconds: f64) -> Option<(f64, f64)> {
         self.track
             .as_ref()
             .filter(|track| now.duration_since(track.last_seen) < TRACK_HOLD)
-            .map(|track| track.predict(now))
+            .map(|track| track.predict(lead_seconds))
     }
 
-    fn aim_point(&self, now: Instant) -> Option<(f64, f64)> {
-        self.predicted(now)
+    fn aim_point(&self, now: Instant, lead_seconds: f64) -> Option<(f64, f64)> {
+        self.predicted(now, lead_seconds)
     }
 
     fn on_candidate(&mut self, x: f32, y: f32, class: usize, published: Instant, now: Instant) {

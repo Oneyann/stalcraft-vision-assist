@@ -296,8 +296,12 @@ impl App {
             } else {
                 ui.add(egui::Slider::new(&mut self.settings.aim_speed, 0.05..=2.0).text("Скорость"));
                 ui.add(
-                    egui::Slider::new(&mut self.settings.max_step, 1.0..=20.0)
+                    egui::Slider::new(&mut self.settings.max_step, 1.0..=60.0)
                         .text("Лимит за кадр"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.settings.lead_ms, 0.0..=200.0)
+                        .text("Упреждение, мс"),
                 );
             }
 
