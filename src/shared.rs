@@ -105,7 +105,7 @@ impl Default for Settings {
             monitor_index: 0,
             detection_size: 480,
             capture_fps: 60,
-            lead_ms: 80.0,
+            lead_ms: 0.0,
             overlay_enabled: true,
             confidence: 0.35,
             nms: 0.45,

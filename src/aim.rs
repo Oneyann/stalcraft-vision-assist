@@ -340,7 +340,7 @@ struct Track {
 
 /// Never lead by more than this many pixels: a noisy jump must not fling the
 /// crosshair away from the target.
-const MAX_LEAD: f64 = 80.0;
+const MAX_LEAD: f64 = 40.0;
 
 impl Track {
     fn new(x: f32, y: f32, class: usize, now: Instant) -> Self {
@@ -374,8 +374,10 @@ impl Track {
             .clamp(0.001, 0.5);
         let vx = (x as f64 - self.raw_x) / dt;
         let vy = (y as f64 - self.raw_y) / dt;
-        self.vx += 0.45 * (vx - self.vx);
-        self.vy += 0.45 * (vy - self.vy);
+        // Very slow velocity estimate: a single jittery detection must not
+        // turn into a large lead impulse. About 200 ms of averaging.
+        self.vx += 0.15 * (vx - self.vx);
+        self.vy += 0.15 * (vy - self.vy);
         self.raw_x = x as f64;
         self.raw_y = y as f64;
         // Lighter smoothing than before: a 0.5 factor added almost a whole
