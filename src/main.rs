@@ -236,7 +236,7 @@ impl App {
             );
             ui.label(
                 egui::RichText::new(format!(
-                    "F4 - сохранить кадр вручную → {}",
+                    "F4 - кадр с разметкой · F5 - кадр-негатив → {}",
                     self.settings.collect_dir
                 ))
                 .small()
@@ -343,7 +343,7 @@ impl App {
 
             ui.separator();
             ui.label(
-                egui::RichText::new("ЛКМ - выстрел и наведение · F2 - выход · F3 - пауза · F4 - сохранить кадр")
+                egui::RichText::new("ЛКМ - выстрел и наведение · F2 - выход · F3 - пауза · F4/F5 - сбор данных")
                     .small()
                     .color(egui::Color32::GRAY),
             );

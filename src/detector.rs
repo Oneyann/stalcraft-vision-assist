@@ -115,12 +115,18 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
                 let manual = shared
                     .collect_snapshot
                     .swap(false, std::sync::atomic::Ordering::Relaxed);
+                // F5: the whole frame is a negative example, whatever the
+                // model thought it saw. Used for mannequins and props.
+                let negative = shared
+                    .collect_negative
+                    .swap(false, std::sync::atomic::Ordering::Relaxed);
                 let uncertain = before
                     .iter()
                     .any(|d| d.confidence < settings.confidence + 0.25);
                 let dropped = before.len() != detections.items.len();
                 let interesting = !before.is_empty() && (uncertain || dropped);
                 if manual
+                    || negative
                     || (settings.collect_enabled
                         && interesting
                         && last_collect.elapsed() > Duration::from_millis(700))
@@ -129,7 +135,7 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
                     let dir = settings.collect_dir.clone();
                     let rgba = frame.rgba.clone();
                     let (w, h) = (frame.width, frame.height);
-                    let items = before.clone();
+                    let items = if negative { Vec::new() } else { before.clone() };
                     std::thread::spawn(move || {
                         if let Err(err) = save_sample(&dir, &rgba, w, h, &items) {
                             eprintln!("[collect] {err}");

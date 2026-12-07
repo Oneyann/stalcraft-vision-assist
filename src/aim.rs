@@ -13,6 +13,7 @@ const VK_LBUTTON: i32 = 0x01;
 const VK_F2: i32 = 0x71;
 const VK_F3: i32 = 0x72;
 const VK_F4: i32 = 0x73;
+const VK_F5: i32 = 0x74;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -59,6 +60,7 @@ fn run(shared: Arc<Shared>) {
     let mut prev_f2 = false;
     let mut prev_f3 = false;
     let mut prev_f4 = false;
+    let mut prev_f5 = false;
     let mut state = AimState::new();
 
     // Diagnostic trace: one row per published detection. Located next to the
@@ -97,6 +99,12 @@ fn run(shared: Arc<Shared>) {
             shared.collect_snapshot.store(true, Ordering::Relaxed);
         }
         prev_f4 = f4;
+
+        let f5 = key_down(VK_F5);
+        if f5 && !prev_f5 {
+            shared.collect_negative.store(true, Ordering::Relaxed);
+        }
+        prev_f5 = f5;
 
         let settings = shared.settings_snapshot();
         let running = shared.running.load(Ordering::Relaxed);

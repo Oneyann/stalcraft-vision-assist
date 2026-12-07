@@ -230,6 +230,7 @@ pub struct Shared {
     pub paused: AtomicBool,
     pub exit: AtomicBool,
     pub collect_snapshot: AtomicBool, // F4: save the current frame manually
+    pub collect_negative: AtomicBool, // F5: save the frame with empty labels
 }
 
 impl Shared {
@@ -245,6 +246,7 @@ impl Shared {
             paused: AtomicBool::new(false),
             exit: AtomicBool::new(false),
             collect_snapshot: AtomicBool::new(false),
+            collect_negative: AtomicBool::new(false),
         })
     }
 
