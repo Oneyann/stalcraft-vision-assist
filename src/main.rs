@@ -249,6 +249,30 @@ impl App {
             ui.checkbox(&mut self.settings.letterbox, "Letterbox (сохранять пропорции, как при обучении YOLO)");
 
             ui.separator();
+            ui.heading("Фильтр ложных объектов");
+            ui.add(
+                egui::Slider::new(&mut self.settings.min_box_height_percent, 0.5..=15.0)
+                    .text("Мин. высота, % экрана"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.settings.max_box_height_percent, 20.0..=100.0)
+                    .text("Макс. высота, % экрана"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.settings.min_box_aspect, 0.05..=1.0)
+                    .text("Мин. ширина/высота"),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.settings.max_box_aspect, 0.3..=3.0)
+                    .text("Макс. ширина/высота"),
+            );
+            ui.label(
+                egui::RichText::new("Рамки других классов и непохожие на игрока отбрасываются")
+                    .small()
+                    .color(egui::Color32::GRAY),
+            );
+
+            ui.separator();
             ui.heading("Цель");
             ui.horizontal(|ui| {
                 ui.label("Класс головы:");
@@ -279,7 +303,7 @@ impl App {
 
             ui.separator();
             ui.label(
-                egui::RichText::new("ПКМ - наведение · F2 - выход · F3 - пауза")
+                egui::RichText::new("ЛКМ - выстрел и наведение · F2 - выход · F3 - пауза")
                     .small()
                     .color(egui::Color32::GRAY),
             );

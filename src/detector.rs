@@ -96,7 +96,7 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
         );
 
         let started = Instant::now();
-        match infer(m, data, map, in_w, in_h, &settings) {
+        match infer(m, data, map, in_w, in_h, &settings, frame.width, frame.height) {
             Ok(detections) => {
                 let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
                 let count = detections.items.len();
@@ -173,6 +173,8 @@ fn infer(
     in_w: usize,
     in_h: usize,
     settings: &crate::shared::Settings,
+    frame_w: u32,
+    frame_h: u32,
 ) -> Result<crate::shared::DetectionSet, String> {
     let tensor = Tensor::from_array(([1usize, 3, in_h, in_w], data))
         .map_err(|e| format!("Входной тензор: {e}"))?;
@@ -215,10 +217,43 @@ fn infer(
         d.h *= map.sy;
     }
 
+    // Filter here, once, so both the debug overlay and the aim loop see the
+    // same cleaned-up list instead of re-filtering it differently.
+    filter_detections(&mut detections, settings, frame_w, frame_h);
+
     Ok(crate::shared::DetectionSet {
         items: detections,
         published: Instant::now(),
     })
+}
+
+/// Keep only boxes that can plausibly be the player: one of the selected
+/// classes, tall enough on screen and with a human-like width/height ratio.
+fn filter_detections(detections: &mut Vec<Detection>, settings: &crate::shared::Settings, frame_w: u32, frame_h: u32) {
+    let frame_h = frame_h.max(1) as f32;
+    let frame_w = frame_w.max(1) as f32;
+    let min_h = (frame_h * settings.min_box_height_percent / 100.0).max(4.0);
+    let max_h = frame_h * settings.max_box_height_percent / 100.0;
+    let min_aspect = settings.min_box_aspect.min(settings.max_box_aspect);
+    let max_aspect = settings.max_box_aspect.max(settings.min_box_aspect);
+
+    detections.retain(|d| {
+        if d.class != settings.head_class && d.class != settings.body_class {
+            return false;
+        }
+        if d.h < min_h || (max_h > min_h && d.h > max_h) {
+            return false;
+        }
+        let aspect = d.w / d.h.max(1.0);
+        if aspect < min_aspect || aspect > max_aspect {
+            return false;
+        }
+        // A box hanging far outside the screen is never a valid target.
+        if d.x + d.w < 0.0 || d.y + d.h < 0.0 || d.x > frame_w || d.y > frame_h {
+            return false;
+        }
+        true
+    });
 }
 
 fn decode_sunpoint(

@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 const INPUT_MOUSE: u32 = 0;
 const MOUSEEVENTF_MOVE: u32 = 0x0001;
 const VK_LBUTTON: i32 = 0x01;
-const VK_RBUTTON: i32 = 0x02;
 const VK_F2: i32 = 0x71;
 const VK_F3: i32 = 0x72;
 
@@ -94,12 +93,13 @@ fn run(shared: Arc<Shared>) {
         let settings = shared.settings_snapshot();
         let running = shared.running.load(Ordering::Relaxed);
         let paused = shared.paused.load(Ordering::Relaxed);
-        let rmb = key_down(VK_RBUTTON);
+        // Left button is both the shot and the aim trigger: corrections are
+        // applied only while the player is actually firing.
         let lmb = key_down(VK_LBUTTON);
         let ours = foreground_is_ours() && !settings.aim_in_active_window;
 
         let now = Instant::now();
-        let active = running && !paused && rmb && !ours;
+        let active = running && !paused && lmb && !ours;
         let candidate = if active {
             pick_target(&shared, &settings, state.predicted(now))
         } else {
@@ -177,8 +177,8 @@ fn run(shared: Arc<Shared>) {
             "выключено"
         } else if paused {
             "пауза"
-        } else if !rmb {
-            "ПКМ не нажата"
+        } else if !lmb {
+            "ЛКМ не нажата"
         } else if ours {
             "окно программы активно"
         } else if point.is_some() {
@@ -207,14 +207,10 @@ fn run(shared: Arc<Shared>) {
                     if used < budget {
                         let allowed = budget - used;
                         if allowed >= 1.0 {
-                            // While shooting: keep horizontal tracking but
-                            // make vertical corrections small and slow, so
-                            // recoil does not become a sharp up/down saw.
-                            let scale = if lmb { 0.15 } else { 1.0 };
+                            // Full correction on both axes while firing.
                             let rx = ex - state.sent.0;
-                            let ry = ey * scale - state.sent.1;
-                            let gate = if lmb { 1.0 } else { 4.0 };
-                            if rx * rx + ry * ry >= gate {
+                            let ry = ey - state.sent.1;
+                            if rx * rx + ry * ry >= 4.0 {
                                 let (mut mx, mut my) = if settings.wind_enabled {
                                     wind.step(
                                         rx,
@@ -236,9 +232,6 @@ fn run(shared: Arc<Shared>) {
                                     let k = allowed / len;
                                     mx = ((mx as f64) * k).round() as i32;
                                     my = ((my as f64) * k).round() as i32;
-                                }
-                                if lmb {
-                                    my = my.clamp(-1, 1);
                                 }
                                 if mx != 0 || my != 0 {
                                     if send_move(mx, my) {

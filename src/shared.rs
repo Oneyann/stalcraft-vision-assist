@@ -74,6 +74,11 @@ pub struct Settings {
     pub max_detections: usize,
     pub class_count: usize, // 0 = infer from the output tensor
     pub letterbox: bool,
+    // Reject false positives before they reach the aim loop or the overlay.
+    pub min_box_height_percent: f32, // of the captured frame height
+    pub max_box_height_percent: f32,
+    pub min_box_aspect: f32, // width / height
+    pub max_box_aspect: f32,
 
     // Target selection
     pub head_class: usize,
@@ -105,6 +110,10 @@ impl Default for Settings {
             max_detections: 50,
             class_count: 0,
             letterbox: true,
+            min_box_height_percent: 2.0,
+            max_box_height_percent: 80.0,
+            min_box_aspect: 0.15,
+            max_box_aspect: 1.5,
             head_class: 1,
             body_class: 0,
             prefer_head: true,
