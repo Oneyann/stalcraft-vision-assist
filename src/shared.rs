@@ -90,8 +90,7 @@ pub struct Settings {
     pub wind_g: f64,
     pub wind_w: f64,
     pub wind_m: f64,
-    pub wind_d: f64,
-}
+    pub wind_d: f64,}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -112,9 +111,9 @@ impl Default for Settings {
             body_y_offset: 0.0,
             fov_percent: 35.0,
             aim_in_active_window: false,
-            aim_speed: 0.35,
-            max_step: 6.0,
-            wind_enabled: true,
+            aim_speed: 0.5,
+            max_step: 1.5,
+            wind_enabled: false,
             wind_g: 9.0,
             wind_w: 0.0,
             wind_m: 4.0,

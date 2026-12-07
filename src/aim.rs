@@ -90,14 +90,12 @@ fn run(shared: Arc<Shared>) {
             stats.frame_size
         };
         let (cx, cy) = (frame_w as f64 / 2.0, frame_h as f64 / 2.0);
-        // Pixels per unit tangent; roughly a 90 degree horizontal FOV.
-        let focal = cx.max(1.0);
 
         if !active {
             state.lose_target();
         }
         if let Some((x, y, class, published)) = candidate {
-            state.on_candidate(x, y, class, published, now, (cx, cy), focal);
+            state.on_candidate(x, y, class, published, now);
         }
 
         let point = if frame_w > 0 && frame_h > 0 {
@@ -127,23 +125,12 @@ fn run(shared: Arc<Shared>) {
                 let ey = py - cy;
                 // Deadzone: detector jitter around the target must not
                 // wiggle the mouse.
-                if ex * ex + ey * ey >= 12.0 * 12.0 {
-                    // Work in angles: the counts needed to bring a target to
-                    // the centre do not depend on how far from it we are.
-                    let want = ((ex / focal).atan() / state.sens, (ey / focal).atan() / state.sens);
-                    // Safety budget per detection: never fling the view.
-                    let want_len = want.0.hypot(want.1);
-                    let want = if want_len > 200.0 {
-                        (want.0 * 200.0 / want_len, want.1 * 200.0 / want_len)
-                    } else {
-                        want
-                    };
-                    // Overshot past the target: drop the momentum.
-                    if state.sent.0 * want.0 + state.sent.1 * want.1 < 0.0 {
-                        wind.reset();
-                    }
-                    let rx = want.0 - state.sent.0;
-                    let ry = want.1 - state.sent.1;
+                if ex * ex + ey * ey >= 10.0 * 10.0 {
+                    // Small proportional steps only: the per-tick step is
+                    // capped, so the view can never be flung even when the
+                    // game's sensitivity is unknown.
+                    let rx = ex - state.sent.0;
+                    let ry = ey - state.sent.1;
                     if rx * rx + ry * ry >= 4.0 {
                         let (mx, my) = if settings.wind_enabled {
                             wind.step(
@@ -247,13 +234,11 @@ fn pick_target(
     best.map(|(_, _, x, y, class)| (x, y, class, set.published))
 }
 
-/// A short-lived track of one target box: filtered position and velocity so
-/// that detector flicker and jitter do not translate into mouse movement.
+/// A short-lived track of one target box: filtered position so that detector
+/// flicker and jitter do not translate into mouse movement.
 struct Track {
     x: f64,
     y: f64,
-    vx: f64,
-    vy: f64,
     class: usize,
     last_seen: Instant,
 }
@@ -263,42 +248,28 @@ impl Track {
         Self {
             x: x as f64,
             y: y as f64,
-            vx: 0.0,
-            vy: 0.0,
             class,
             last_seen: now,
         }
     }
 
-    fn predict(&self, now: Instant) -> (f64, f64) {
-        let dt = now.duration_since(self.last_seen).as_secs_f64();
-        (self.x + self.vx * dt, self.y + self.vy * dt)
+    fn predict(&self, _now: Instant) -> (f64, f64) {
+        (self.x, self.y)
     }
 
     fn update(&mut self, x: f32, y: f32, now: Instant) {
-        let dt = now
-            .duration_since(self.last_seen)
-            .as_secs_f64()
-            .max(0.001);
-        let vx = (x as f64 - self.x) / dt;
-        let vy = (y as f64 - self.y) / dt;
         self.x += 0.5 * (x as f64 - self.x);
         self.y += 0.5 * (y as f64 - self.y);
-        self.vx += 0.3 * (vx - self.vx);
-        self.vy += 0.3 * (vy - self.vy);
         self.last_seen = now;
     }
 }
 
 /// How long a track survives without a matching detection.
-const TRACK_HOLD: Duration = Duration::from_millis(300);
+const TRACK_HOLD: Duration = Duration::from_millis(250);
 
-/// Aiming state: the current track plus a learned estimate of how much the
-/// view rotates (radians) per sent mouse count.
+/// Aiming state: the current track and the counts already sent towards it.
 struct AimState {
-    sens: f64,
     sent: (f64, f64),
-    prev_error: Option<(f64, f64)>,
     track: Option<Track>,
     last_published: Option<Instant>,
 }
@@ -306,9 +277,7 @@ struct AimState {
 impl AimState {
     fn new() -> Self {
         Self {
-            sens: 5e-5,
             sent: (0.0, 0.0),
-            prev_error: None,
             track: None,
             last_published: None,
         }
@@ -325,20 +294,11 @@ impl AimState {
         self.predicted(now)
     }
 
-    fn on_candidate(
-        &mut self,
-        x: f32,
-        y: f32,
-        class: usize,
-        published: Instant,
-        now: Instant,
-        center: (f64, f64),
-        focal: f64,
-    ) {
+    fn on_candidate(&mut self, x: f32, y: f32, class: usize, published: Instant, now: Instant) {
         if self.last_published != Some(published) {
             self.last_published = Some(published);
-            let delta = (x as f64 - center.0, y as f64 - center.1);
-            self.observe(delta, focal);
+            // A fresh detection starts a new movement budget.
+            self.sent = (0.0, 0.0);
         }
         match &mut self.track {
             Some(track) if track.class == class => track.update(x, y, now),
@@ -346,29 +306,7 @@ impl AimState {
         }
     }
 
-    /// Learn how much the view rotates per mouse count from how far the
-    /// target moved after the previous burst of counts. The estimate works
-    /// in angles, so it does not depend on the target's distance and still
-    /// learns while the aim orbits around it.
-    fn observe(&mut self, delta: (f64, f64), focal: f64) {
-        let error = ((delta.0 / focal).atan(), (delta.1 / focal).atan());
-        if let Some(prev) = self.prev_error {
-            let sent_len = self.sent.0.hypot(self.sent.1);
-            if sent_len > 6.0 {
-                let shift = (prev.0 - error.0, prev.1 - error.1);
-                let measured =
-                    (shift.0 * self.sent.0 + shift.1 * self.sent.1) / (sent_len * sent_len);
-                if measured.is_finite() && measured > 0.0 {
-                    self.sens = (0.5 * self.sens + 0.5 * measured).clamp(1e-6, 5e-2);
-                }
-            }
-        }
-        self.prev_error = Some(error);
-        self.sent = (0.0, 0.0);
-    }
-
     fn lose_target(&mut self) {
-        self.prev_error = None;
         self.sent = (0.0, 0.0);
         self.track = None;
         self.last_published = None;
