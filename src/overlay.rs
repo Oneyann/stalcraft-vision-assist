@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-const CLASS_NAME: &str = "SunoneOverlayRS";
+const CLASS_NAME: &str = "StalcraftVisionAssistOverlay";
 
 const HEAD_COLOR: (u8, u8, u8) = (255, 90, 90);
 const BODY_COLOR: (u8, u8, u8) = (90, 190, 255);
@@ -45,7 +45,7 @@ fn run(shared: Arc<Shared>) {
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = wide(CLASS_NAME);
-        let window_name = wide("Sunone Overlay");
+        let window_name = wide("Stalcraft Vision Overlay");
 
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),

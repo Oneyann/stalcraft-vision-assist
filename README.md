@@ -23,7 +23,7 @@
 cargo +stable-x86_64-pc-windows-msvc build --release
 ```
 
-Готовый `sunone_aimbot_rs.exe` появится в `target\release\`.
+Готовый `stalcraft_vision_assist.exe` появится в `target\release\`.
 
 ## Использование
 
