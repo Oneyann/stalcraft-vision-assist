@@ -77,8 +77,37 @@ fn run(shared: Arc<Shared>) {
         let rmb = key_down(VK_RBUTTON);
         let ours = foreground_is_ours() && !settings.aim_in_active_window;
 
-        let target = if running && !paused && rmb && !ours {
-            pick_target(&shared, &settings, state.aim_point())
+        let now = Instant::now();
+        let active = running && !paused && rmb && !ours;
+        let candidate = if active {
+            pick_target(&shared, &settings, state.predicted(now))
+        } else {
+            None
+        };
+
+        let (frame_w, frame_h) = {
+            let stats = shared.stats.lock().unwrap();
+            stats.frame_size
+        };
+        let (cx, cy) = (frame_w as f64 / 2.0, frame_h as f64 / 2.0);
+
+        if !active {
+            state.lose_target();
+        }
+        if let Some((x, y, class, published)) = candidate {
+            state.on_candidate(
+                x,
+                y,
+                class,
+                published,
+                now,
+                (cx, cy),
+                (cx * cx + cy * cy).sqrt() * 2.0,
+            );
+        }
+
+        let point = if frame_w > 0 && frame_h > 0 {
+            state.aim_point(now)
         } else {
             None
         };
@@ -91,73 +120,58 @@ fn run(shared: Arc<Shared>) {
             "ПКМ не нажата"
         } else if ours {
             "окно программы активно"
-        } else if target.is_some() {
+        } else if point.is_some() {
             "наведение"
         } else {
             target_miss_reason(&shared)
         };
         set_aim_status(&shared, status);
 
-        match target {
-            Some((tx, ty, published)) => {
-                let (frame_w, frame_h) = {
-                    let stats = shared.stats.lock().unwrap();
-                    stats.frame_size
-                };
-                if frame_w > 0 && frame_h > 0 {
-                    let (cx, cy) = (frame_w as f64 / 2.0, frame_h as f64 / 2.0);
-                    let delta = (tx as f64 - cx, ty as f64 - cy);
-                    if state.last_published != Some(published) {
-                        state.observe(delta, (cx * cx + cy * cy).sqrt() * 2.0);
-                        state.last_published = Some(published);
-                        state.smooth_to(tx, ty);
-                    }
-                    let (sx, sy) = state.smoothed.unwrap_or((tx, ty));
-                    let ex = sx as f64 - cx;
-                    let ey = sy as f64 - cy;
-                    // Deadzone: detector jitter around the target must not
-                    // wiggle the mouse.
-                    if ex * ex + ey * ey >= 12.0 * 12.0 {
-                        // Target offset converted to mouse counts with the learned
-                        // sensitivity, minus the counts already sent for this
-                        // detection: this stops the aim from overshooting while
-                        // the next frame is being inferred.
-                        let want = (ex / state.gain, ey / state.gain);
-                        let rx = want.0 - state.sent.0;
-                        let ry = want.1 - state.sent.1;
-                        if rx * rx + ry * ry >= 4.0 {
-                            let (mx, my) = if settings.wind_enabled {
-                                wind.step(
-                                    rx,
-                                    ry,
-                                    &WindParams {
-                                        g: settings.wind_g,
-                                        w: settings.wind_w,
-                                        m: settings.wind_m,
-                                        d: settings.wind_d,
-                                    },
-                                )
+        match point {
+            Some((px, py)) => {
+                let ex = px - cx;
+                let ey = py - cy;
+                // Deadzone: detector jitter around the target must not
+                // wiggle the mouse.
+                if ex * ex + ey * ey >= 12.0 * 12.0 {
+                    // Target offset converted to mouse counts with the learned
+                    // sensitivity, minus the counts already sent for this
+                    // detection: this stops the aim from overshooting while
+                    // the next frame is being inferred.
+                    let want = (ex / state.gain, ey / state.gain);
+                    let rx = want.0 - state.sent.0;
+                    let ry = want.1 - state.sent.1;
+                    if rx * rx + ry * ry >= 4.0 {
+                        let (mx, my) = if settings.wind_enabled {
+                            wind.step(
+                                rx,
+                                ry,
+                                &WindParams {
+                                    g: settings.wind_g,
+                                    w: settings.wind_w,
+                                    m: settings.wind_m,
+                                    d: settings.wind_d,
+                                },
+                            )
+                        } else {
+                            linear_step(rx, ry, settings.aim_speed as f64, settings.max_step as f64)
+                        };
+                        if mx != 0 || my != 0 {
+                            if send_move(mx, my) {
+                                state.sent.0 += mx as f64;
+                                state.sent.1 += my as f64;
                             } else {
-                                linear_step(rx, ry, settings.aim_speed as f64, settings.max_step as f64)
-                            };
-                            if mx != 0 || my != 0 {
-                                if send_move(mx, my) {
-                                    state.sent.0 += mx as f64;
-                                    state.sent.1 += my as f64;
-                                } else {
-                                    set_aim_status(&shared, "SendInput отклонён");
-                                }
+                                set_aim_status(&shared, "SendInput отклонён");
                             }
                         }
                     }
                 }
                 shared.set_stats(|s| {
                     s.aim_active = true;
-                    s.target = Some((tx, ty));
+                    s.target = Some((px as f32, py as f32));
                 });
             }
             None => {
-                state.lose_target();
                 wind.reset();
                 shared.set_stats(|s| {
                     s.aim_active = false;
@@ -173,8 +187,8 @@ fn run(shared: Arc<Shared>) {
 fn pick_target(
     shared: &Shared,
     settings: &Settings,
-    last: Option<(f32, f32)>,
-) -> Option<(f32, f32, Instant)> {
+    reference: Option<(f64, f64)>,
+) -> Option<(f32, f32, usize, Instant)> {
     let detections = shared.detections.lock().unwrap();
     let set = detections.as_ref()?;
     if set.published.elapsed() > Duration::from_millis(250) {
@@ -194,7 +208,13 @@ fn pick_target(
     let rx = cx * fov;
     let ry = cy * fov;
 
-    let mut best: Option<(u8, u8, f32, f32, f32, f32)> = None; // (priority, sticky, sticky_d2, d2, x, y)
+    // With a live track only accept candidates near its prediction: this is
+    // what stops the target from flipping between boxes.
+    let reference = reference.map(|(x, y)| (x as f32, y as f32));
+    let (bx, by) = reference.unwrap_or((cx, cy));
+    const GATE: f32 = 140.0;
+
+    let mut best: Option<(u8, f32, f32, f32, usize)> = None; // (priority, ref_d2, x, y, class)
     for det in &set.items {
         if det.class != settings.head_class && det.class != settings.body_class {
             continue;
@@ -208,36 +228,75 @@ fn pick_target(
         if nx * nx + ny * ny > 1.0 {
             continue;
         }
+        let ref_d2 = (x - bx) * (x - bx) + (y - by) * (y - by);
+        if reference.is_some() && ref_d2 > GATE * GATE {
+            continue;
+        }
         let priority = if settings.prefer_head && det.class == settings.head_class {
             0u8
         } else {
             1u8
         };
-        // Keep the previous target between frames and, among nearby boxes,
-        // prefer the one closest to it: ranking by distance to the screen
-        // centre flipped between overlapping boxes of the same player.
-        let sticky_d2 = match last {
-            Some((lx, ly)) => (x - lx) * (x - lx) + (y - ly) * (y - ly),
-            None => f32::MAX,
-        };
-        let sticky = if sticky_d2 <= 90.0 * 90.0 { 0u8 } else { 1u8 };
-        let dist2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-        if best.map_or(true, |(bp, bs, bsd, bd, _, _)| {
-            (priority, sticky, sticky_d2, dist2) < (bp, bs, bsd, bd)
-        }) {
-            best = Some((priority, sticky, sticky_d2, dist2, x, y));
+        if best.map_or(true, |(bp, bd, _, _, _)| (priority, ref_d2) < (bp, bd)) {
+            best = Some((priority, ref_d2, x, y, det.class));
         }
     }
-    best.map(|(_, _, _, _, x, y)| (x, y, set.published))
+    best.map(|(_, _, x, y, class)| (x, y, class, set.published))
 }
 
-/// Per-target aiming state: a smoothed aim point plus a learned estimate of
-/// how many screen pixels the target moves per sent mouse count.
+/// A short-lived track of one target box: filtered position and velocity so
+/// that detector flicker and jitter do not translate into mouse movement.
+struct Track {
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+    class: usize,
+    last_seen: Instant,
+}
+
+impl Track {
+    fn new(x: f32, y: f32, class: usize, now: Instant) -> Self {
+        Self {
+            x: x as f64,
+            y: y as f64,
+            vx: 0.0,
+            vy: 0.0,
+            class,
+            last_seen: now,
+        }
+    }
+
+    fn predict(&self, now: Instant) -> (f64, f64) {
+        let dt = now.duration_since(self.last_seen).as_secs_f64();
+        (self.x + self.vx * dt, self.y + self.vy * dt)
+    }
+
+    fn update(&mut self, x: f32, y: f32, now: Instant) {
+        let dt = now
+            .duration_since(self.last_seen)
+            .as_secs_f64()
+            .max(0.001);
+        let vx = (x as f64 - self.x) / dt;
+        let vy = (y as f64 - self.y) / dt;
+        self.x += 0.5 * (x as f64 - self.x);
+        self.y += 0.5 * (y as f64 - self.y);
+        self.vx += 0.3 * (vx - self.vx);
+        self.vy += 0.3 * (vy - self.vy);
+        self.last_seen = now;
+    }
+}
+
+/// How long a track survives without a matching detection.
+const TRACK_HOLD: Duration = Duration::from_millis(300);
+
+/// Aiming state: the current track plus a learned estimate of how many
+/// screen pixels the target moves per sent mouse count.
 struct AimState {
     gain: f64,
     sent: (f64, f64),
     prev_delta: Option<(f64, f64)>,
-    smoothed: Option<(f32, f32)>,
+    track: Option<Track>,
     last_published: Option<Instant>,
 }
 
@@ -247,13 +306,41 @@ impl AimState {
             gain: 1.0,
             sent: (0.0, 0.0),
             prev_delta: None,
-            smoothed: None,
+            track: None,
             last_published: None,
         }
     }
 
-    fn aim_point(&self) -> Option<(f32, f32)> {
-        self.smoothed
+    fn predicted(&self, now: Instant) -> Option<(f64, f64)> {
+        self.track
+            .as_ref()
+            .filter(|track| now.duration_since(track.last_seen) < TRACK_HOLD)
+            .map(|track| track.predict(now))
+    }
+
+    fn aim_point(&self, now: Instant) -> Option<(f64, f64)> {
+        self.predicted(now)
+    }
+
+    fn on_candidate(
+        &mut self,
+        x: f32,
+        y: f32,
+        class: usize,
+        published: Instant,
+        now: Instant,
+        center: (f64, f64),
+        screen_diag: f64,
+    ) {
+        if self.last_published != Some(published) {
+            self.last_published = Some(published);
+            let delta = (x as f64 - center.0, y as f64 - center.1);
+            self.observe(delta, screen_diag);
+        }
+        match &mut self.track {
+            Some(track) if track.class == class => track.update(x, y, now),
+            _ => self.track = Some(Track::new(x, y, class, now)),
+        }
     }
 
     /// Learn the game's sensitivity from how far the target moved after the
@@ -274,17 +361,10 @@ impl AimState {
         self.sent = (0.0, 0.0);
     }
 
-    fn smooth_to(&mut self, x: f32, y: f32) {
-        self.smoothed = Some(match self.smoothed {
-            Some((px, py)) => (px + 0.35 * (x - px), py + 0.35 * (y - py)),
-            None => (x, y),
-        });
-    }
-
     fn lose_target(&mut self) {
         self.prev_delta = None;
         self.sent = (0.0, 0.0);
-        self.smoothed = None;
+        self.track = None;
         self.last_published = None;
     }
 }
