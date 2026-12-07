@@ -91,7 +91,8 @@ pub struct Settings {
 
     // Movement
     pub aim_speed: f32,
-    pub max_step: f32,
+    pub max_step: f32,          // total counts allowed per detection frame
+    pub step_per_tick: f32,     // counts per 1 ms tick: spreads the budget
     pub wind_enabled: bool,
     pub wind_g: f64,
     pub wind_w: f64,
@@ -124,6 +125,7 @@ impl Default for Settings {
             aim_in_active_window: false,
             aim_speed: 0.5,
             max_step: 30.0,
+            step_per_tick: 1.0,
             wind_enabled: false,
             wind_g: 9.0,
             wind_w: 0.0,

@@ -300,6 +300,10 @@ impl App {
                         .text("Лимит за кадр"),
                 );
                 ui.add(
+                    egui::Slider::new(&mut self.settings.step_per_tick, 1.0..=4.0)
+                        .text("Счётчиков за тик (плавность)"),
+                );
+                ui.add(
                     egui::Slider::new(&mut self.settings.lead_ms, 0.0..=200.0)
                         .text("Упреждение, мс"),
                 );

@@ -203,11 +203,14 @@ fn run(shared: Arc<Shared>) {
                     // flown past the target. The limit is therefore PER
                     // DETECTION, and the controller holds until the next
                     // fresh frame instead of chasing a stale one.
-                    let budget = (settings.max_step as f64).clamp(1.0, 20.0);
+                    let budget = (settings.max_step as f64).clamp(1.0, 60.0);
                     let used = state.sent.0.abs() + state.sent.1.abs();
                     if used < budget {
                         let allowed = budget - used;
-                        if allowed >= 1.0 {
+                        // Spread that budget across the 1 ms ticks instead
+                        // of sending it as one big jump per detection.
+                        let tick_cap = allowed.min(settings.step_per_tick.max(0.5) as f64);
+                        if tick_cap >= 1.0 {
                             // Full correction on both axes while firing.
                             let rx = ex - state.sent.0;
                             let ry = ey - state.sent.1;
@@ -224,13 +227,12 @@ fn run(shared: Arc<Shared>) {
                                         },
                                     )
                                 } else {
-                                    linear_step(rx, ry, settings.aim_speed as f64, allowed)
+                                    linear_step(rx, ry, settings.aim_speed as f64, tick_cap)
                                 };
-                                // Enforce the per-detection budget also when
-                                // wind mouse is enabled.
+                                // Same per-tick limit for wind mouse.
                                 let len = (mx as f64).hypot(my as f64);
-                                if len > allowed {
-                                    let k = allowed / len;
+                                if len > tick_cap {
+                                    let k = tick_cap / len;
                                     mx = ((mx as f64) * k).round() as i32;
                                     my = ((my as f64) * k).round() as i32;
                                 }
