@@ -1,0 +1,443 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod aim;
+mod capture;
+mod detector;
+mod overlay;
+mod shared;
+
+use eframe::egui;
+use shared::{Latest, ModelStatus, RawFrame, Shared, Stats};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 780.0])
+            .with_min_inner_size([900.0, 560.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        shared::WINDOW_TITLE,
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+    )
+}
+
+struct App {
+    shared: Arc<Shared>,
+    settings: shared::Settings,
+    texture: Option<egui::TextureHandle>,
+    monitors: Vec<MonitorEntry>,
+    monitor_error: String,
+}
+
+struct MonitorEntry {
+    name: String,
+    width: u32,
+    height: u32,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let shared = Shared::new();
+        let latest = Arc::new(Latest::<RawFrame>::new());
+        capture::spawn(shared.clone(), latest.clone());
+        detector::spawn(shared.clone(), latest.clone());
+        aim::spawn(shared.clone());
+        overlay::spawn(shared.clone());
+
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+
+        let mut app = Self {
+            shared,
+            settings: shared::Settings::default(),
+            texture: None,
+            monitors: Vec::new(),
+            monitor_error: String::new(),
+        };
+        app.refresh_monitors();
+        app
+    }
+
+    fn refresh_monitors(&mut self) {
+        match xcap::Monitor::all() {
+            Ok(list) => {
+                self.monitors = list
+                    .iter()
+                    .map(|m| MonitorEntry {
+                        name: m.friendly_name().unwrap_or_else(|_| m.name().unwrap_or_default()),
+                        width: m.width().unwrap_or(0),
+                        height: m.height().unwrap_or(0),
+                    })
+                    .collect();
+                self.monitor_error.clear();
+            }
+            Err(err) => {
+                self.monitors.clear();
+                self.monitor_error = err.to_string();
+            }
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let stats: Stats = self.shared.stats.lock().unwrap().clone();
+        let running = self.shared.running.load(Ordering::Relaxed);
+        let paused = self.shared.paused.load(Ordering::Relaxed);
+
+        ui.horizontal(|ui| {
+            let (label, color) = if running {
+                ("■ Стоп", egui::Color32::from_rgb(255, 90, 90))
+            } else {
+                ("▶ Старт", egui::Color32::from_rgb(90, 220, 120))
+            };
+            if ui
+                .add(egui::Button::new(egui::RichText::new(label).color(color).strong()))
+                .clicked()
+            {
+                self.shared.running.store(!running, Ordering::Relaxed);
+            }
+
+            let mut pause = paused;
+            if ui
+                .add_enabled(running, egui::Checkbox::new(&mut pause, "Пауза (F3)"))
+                .changed()
+            {
+                self.shared.paused.store(pause, Ordering::Relaxed);
+            }
+
+            ui.separator();
+            ui.label(format!("Захват: {:.0} fps", stats.capture_fps));
+            ui.separator();
+            ui.label(format!("Инференс: {:.1} мс ({:.0} fps)", stats.infer_ms, stats.infer_fps));
+            ui.separator();
+            ui.label(format!("Задержка: {:.0} мс", stats.latency_ms));
+            ui.separator();
+            ui.label(format!("Цели: {}", stats.detections));
+            ui.separator();
+            ui.colored_label(
+                if stats.aim_status == "наведение" {
+                    egui::Color32::from_rgb(90, 220, 120)
+                } else {
+                    egui::Color32::GRAY
+                },
+                if stats.aim_status.is_empty() {
+                    "ожидание"
+                } else {
+                    stats.aim_status.as_str()
+                },
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Выход (F2)").clicked() {
+                    self.shared.exit.store(true, Ordering::Relaxed);
+                }
+            });
+        });
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.heading("Модель");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings.model_path)
+                    .hint_text("путь к .onnx (можно перетащить файл в окно)")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Выбрать .onnx…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("ONNX model", &["onnx"])
+                        .pick_file()
+                    {
+                        self.settings.model_path = path.display().to_string();
+                    }
+                }
+                if ui.button("Сбросить").clicked() {
+                    self.settings.model_path.clear();
+                }
+                if ui
+                    .button("⟳")
+                    .on_hover_text("Перезагрузить модель")
+                    .clicked()
+                {
+                    self.shared.model_reload.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+
+            let status = self.shared.model.lock().unwrap().clone();
+            match status {
+                ModelStatus::Empty => {
+                    ui.colored_label(egui::Color32::GRAY, "Модель не выбрана");
+                }
+                ModelStatus::Loading(path) => {
+                    ui.colored_label(egui::Color32::YELLOW, format!("Загрузка: {path}…"));
+                }
+                ModelStatus::Loaded(info) => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(90, 220, 120),
+                        format!("Загружена: {}", short_path(&info.path)),
+                    );
+                    ui.label(format!("Вход: {:?}", info.input));
+                    for (name, shape) in &info.outputs {
+                        ui.label(format!("Выход «{name}»: {shape:?}"));
+                    }
+                }
+                ModelStatus::Error(err) => {
+                    ui.colored_label(egui::Color32::from_rgb(255, 100, 100), format!("Ошибка: {err}"));
+                }
+            }
+
+            ui.separator();
+            ui.heading("Захват");
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("monitor")
+                    .selected_text(
+                        self.monitors
+                            .get(self.settings.monitor_index)
+                            .map(|m| format!("{} ({}×{})", m.name, m.width, m.height))
+                            .unwrap_or_else(|| "монитор не выбран".to_string()),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (index, m) in self.monitors.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut self.settings.monitor_index,
+                                index,
+                                format!("{} ({}×{})", m.name, m.width, m.height),
+                            );
+                        }
+                    });
+                if ui.button("⟳").clicked() {
+                    self.refresh_monitors();
+                }
+            });
+            if !self.monitor_error.is_empty() {
+                ui.colored_label(egui::Color32::from_rgb(255, 100, 100), &self.monitor_error);
+            }
+            ui.add(egui::Slider::new(&mut self.settings.capture_fps, 5..=240).text("FPS захвата"));
+            ui.checkbox(&mut self.settings.overlay_enabled, "Оверлей поверх экрана (отладка)");
+            ui.label(
+                egui::RichText::new("Игра должна быть в оконном/безрамочном режиме")
+                    .small()
+                    .color(egui::Color32::GRAY),
+            );
+
+            ui.separator();
+            ui.heading("Детектор");
+            ui.add(egui::Slider::new(&mut self.settings.confidence, 0.05..=0.95).text("Порог уверенности"));
+            ui.add(egui::Slider::new(&mut self.settings.nms, 0.1..=0.9).text("Порог NMS"));
+            ui.add(egui::Slider::new(&mut self.settings.max_detections, 1..=300).text("Макс. детекций"));
+            ui.horizontal(|ui| {
+                ui.label("Классов в модели (0 = авто):");
+                ui.add(egui::DragValue::new(&mut self.settings.class_count).range(0..=1000));
+            });
+            ui.add(egui::Slider::new(&mut self.settings.detection_size, 160..=1280).text("Размер входа (если динамический)"));
+            ui.checkbox(&mut self.settings.letterbox, "Letterbox (сохранять пропорции, как при обучении YOLO)");
+
+            ui.separator();
+            ui.heading("Цель");
+            ui.horizontal(|ui| {
+                ui.label("Класс головы:");
+                ui.add(egui::DragValue::new(&mut self.settings.head_class).range(0..=999));
+                ui.label("Класс тела:");
+                ui.add(egui::DragValue::new(&mut self.settings.body_class).range(0..=999));
+            });
+            ui.checkbox(&mut self.settings.prefer_head, "Приоритет головы");
+            ui.add(egui::Slider::new(&mut self.settings.body_y_offset, -0.5..=0.5).text("Смещение точки по телу"));
+            ui.add(egui::Slider::new(&mut self.settings.fov_percent, 5.0..=100.0).text("FOV, % экрана"));
+            ui.checkbox(&mut self.settings.aim_in_active_window, "Наводить при активном окне программы (тест)");
+
+            ui.separator();
+            ui.heading("Движение");
+            ui.checkbox(&mut self.settings.wind_enabled, "Wind mouse");
+            if self.settings.wind_enabled {
+                ui.add(egui::Slider::new(&mut self.settings.wind_g, 0.0..=30.0).text("G"));
+                ui.add(egui::Slider::new(&mut self.settings.wind_w, 0.0..=20.0).text("W"));
+                ui.add(egui::Slider::new(&mut self.settings.wind_m, 0.5..=30.0).text("M"));
+                ui.add(egui::Slider::new(&mut self.settings.wind_d, 1.0..=50.0).text("D"));
+            } else {
+                ui.add(egui::Slider::new(&mut self.settings.aim_speed, 0.05..=2.0).text("Скорость"));
+                ui.add(egui::Slider::new(&mut self.settings.max_step, 1.0..=50.0).text("Макс. шаг"));
+            }
+
+            ui.separator();
+            ui.label(
+                egui::RichText::new("ПКМ - наведение · F2 - выход · F3 - пауза")
+                    .small()
+                    .color(egui::Color32::GRAY),
+            );
+            ui.add_space(8.0);
+        });
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui) {
+        let preview = self.shared.preview.lock().unwrap().clone();
+        let Some(frame) = preview else {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new("Нажмите «Старт», чтобы начать захват экрана")
+                        .color(egui::Color32::GRAY),
+                );
+            });
+            return;
+        };
+
+        let avail = ui.available_size();
+        let scale = (avail.x / frame.width as f32)
+            .min(avail.y / frame.height as f32)
+            .max(0.05);
+        let size = egui::vec2(frame.width as f32 * scale, frame.height as f32 * scale);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [frame.width as usize, frame.height as usize],
+            &frame.rgba,
+        );
+        match &mut self.texture {
+            Some(texture) if texture.resolution() == [frame.width as usize, frame.height as usize] => {
+                texture.set(color, egui::TextureOptions::LINEAR);
+            }
+            _ => {
+                self.texture = Some(ui.ctx().load_texture(
+                    "preview",
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+        let texture_id = self.texture.as_ref().unwrap().id();
+        ui.painter().image(
+            texture_id,
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+
+        let (frame_w, frame_h) = {
+            let stats = self.shared.stats.lock().unwrap();
+            stats.frame_size
+        };
+        if frame_w == 0 || frame_h == 0 {
+            return;
+        }
+        let sx = rect.width() / frame_w as f32;
+        let sy = rect.height() / frame_h as f32;
+        let stats = self.shared.stats.lock().unwrap().clone();
+        let painter = ui.painter();
+
+        if let Some(set) = self.shared.detections.lock().unwrap().clone() {
+            for det in &set.items {
+                let box_rect = egui::Rect::from_min_size(
+                    rect.min + egui::vec2(det.x * sx, det.y * sy),
+                    egui::vec2(det.w * sx, det.h * sy),
+                );
+                let color = if det.class == self.settings.head_class {
+                    egui::Color32::from_rgb(255, 90, 90)
+                } else if det.class == self.settings.body_class {
+                    egui::Color32::from_rgb(90, 190, 255)
+                } else {
+                    egui::Color32::from_rgb(140, 255, 140)
+                };
+                painter.rect_stroke(
+                    box_rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Stroke::new(1.5, color),
+                    egui::StrokeKind::Outside,
+                );
+                painter.text(
+                    box_rect.left_top(),
+                    egui::Align2::LEFT_BOTTOM,
+                    format!("{} {:.2}", det.class, det.confidence),
+                    egui::FontId::monospace(11.0),
+                    color,
+                );
+            }
+        }
+
+        let fov = (self.settings.fov_percent / 100.0).max(0.01);
+        painter.add(egui::Shape::ellipse_stroke(
+            rect.center(),
+            egui::vec2(rect.width() / 2.0 * fov, rect.height() / 2.0 * fov),
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 255, 130)),
+        ));
+
+        let center = rect.center();
+        let cross = egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 255, 130));
+        painter.line_segment(
+            [center - egui::vec2(8.0, 0.0), center + egui::vec2(8.0, 0.0)],
+            cross,
+        );
+        painter.line_segment(
+            [center - egui::vec2(0.0, 8.0), center + egui::vec2(0.0, 8.0)],
+            cross,
+        );
+
+        // Point the aim worker is currently pulling towards.
+        if let Some((tx, ty)) = stats.target {
+            painter.circle_filled(
+                rect.min + egui::vec2(tx * sx, ty * sy),
+                4.0,
+                egui::Color32::YELLOW,
+            );
+        }
+
+        if !stats.capture_error.is_empty() {
+            ui.colored_label(egui::Color32::from_rgb(255, 100, 100), stats.capture_error);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.shared.is_exiting() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // Drop an .onnx file anywhere on the window to load it.
+        let dropped: Vec<egui::DroppedFileHandle> = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            let path = file.path();
+            if path
+                .extension()
+                .map(|ext| ext.eq_ignore_ascii_case("onnx"))
+                .unwrap_or(false)
+            {
+                self.settings.model_path = path.display().to_string();
+            }
+        }
+
+        // Publish the interface's working copy to the worker threads.
+        *self.shared.settings.write().unwrap() = self.settings.clone();
+
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.top_bar(ui);
+            ui.add_space(4.0);
+        });
+        egui::Panel::left("side")
+            .resizable(true)
+            .default_size(360.0)
+            .show(ui, |ui| self.side_panel(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
+
+        let running = self.shared.running.load(Ordering::Relaxed);
+        ctx.request_repaint_after(Duration::from_millis(if running { 16 } else { 200 }));
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.shared.exit.store(true, Ordering::Relaxed);
+    }
+}
+
+fn short_path(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}

@@ -1,0 +1,228 @@
+// Shared state between the UI, capture, inference and aiming threads.
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+/// Must match the eframe window title: the aim loop uses it to ignore input
+/// while the user is interacting with our own interface.
+pub const WINDOW_TITLE: &str = "Sunone Aimbot RS";
+
+/// A captured screen frame in RGBA8, top-left origin.
+#[derive(Clone)]
+pub struct RawFrame {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub captured: Instant,
+}
+
+/// One detected object, coordinates in the captured frame's pixel space.
+#[derive(Clone, Copy, Debug)]
+pub struct Detection {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub class: usize,
+    pub confidence: f32,
+}
+
+impl Detection {
+    pub fn center(&self) -> (f32, f32) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+
+    pub fn area(&self) -> f32 {
+        self.w.max(0.0) * self.h.max(0.0)
+    }
+
+    pub fn iou(&self, other: &Detection) -> f32 {
+        let x1 = self.x.max(other.x);
+        let y1 = self.y.max(other.y);
+        let x2 = (self.x + self.w).min(other.x + other.w);
+        let y2 = (self.y + self.h).min(other.y + other.h);
+        let inter = (x2 - x1).max(0.0) * (y2 - y1).max(0.0);
+        let union = self.area() + other.area() - inter;
+        if union <= 0.0 {
+            0.0
+        } else {
+            inter / union
+        }
+    }
+}
+
+/// The latest detection result plus the publish timestamp for freshness checks.
+#[derive(Clone)]
+pub struct DetectionSet {
+    pub items: Vec<Detection>,
+    pub published: Instant,
+}
+
+/// Everything the user configures in the interface.
+#[derive(Clone)]
+pub struct Settings {
+    // Model / capture
+    pub model_path: String,
+    pub monitor_index: usize,
+    pub detection_size: u32, // used only when the model input is dynamic
+    pub capture_fps: u32,
+    pub overlay_enabled: bool, // debug overlay drawn on top of the screen
+
+    // Detector
+    pub confidence: f32,
+    pub nms: f32,
+    pub max_detections: usize,
+    pub class_count: usize, // 0 = infer from the output tensor
+    pub letterbox: bool,
+
+    // Target selection
+    pub head_class: usize,
+    pub body_class: usize,
+    pub prefer_head: bool,
+    pub body_y_offset: f32, // fraction of the box height
+    pub fov_percent: f32,    // ellipse half-size as % of the screen half-size
+    pub aim_in_active_window: bool, // test mode: aim while our own window is focused
+
+    // Movement
+    pub aim_speed: f32,
+    pub max_step: f32,
+    pub wind_enabled: bool,
+    pub wind_g: f64,
+    pub wind_w: f64,
+    pub wind_m: f64,
+    pub wind_d: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            model_path: String::new(),
+            monitor_index: 0,
+            detection_size: 640,
+            capture_fps: 60,
+            overlay_enabled: true,
+            confidence: 0.35,
+            nms: 0.45,
+            max_detections: 50,
+            class_count: 0,
+            letterbox: true,
+            head_class: 1,
+            body_class: 0,
+            prefer_head: true,
+            body_y_offset: 0.0,
+            fov_percent: 35.0,
+            aim_in_active_window: false,
+            aim_speed: 0.35,
+            max_step: 6.0,
+            wind_enabled: true,
+            wind_g: 9.0,
+            wind_w: 3.0,
+            wind_m: 4.0,
+            wind_d: 12.0,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Stats {
+    pub capture_fps: f32,
+    pub infer_fps: f32,
+    pub infer_ms: f32,
+    pub detections: usize,
+    pub latency_ms: f32,
+    pub aim_active: bool,
+    pub aim_status: String,
+    pub target: Option<(f32, f32)>,
+    pub frame_size: (u32, u32),
+    pub capture_error: String,
+}
+
+#[derive(Clone)]
+pub struct ModelInfo {
+    pub path: String,
+    pub input: Vec<usize>,
+    pub outputs: Vec<(String, Vec<usize>)>,
+}
+
+#[derive(Clone)]
+pub enum ModelStatus {
+    Empty,
+    Loading(String),
+    Loaded(ModelInfo),
+    Error(String),
+}
+
+/// Latest-value slot: producers overwrite, the consumer always gets the newest.
+pub struct Latest<T> {
+    slot: Mutex<Option<T>>,
+    cv: Condvar,
+}
+
+impl<T> Latest<T> {
+    pub fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn publish(&self, value: T) {
+        *self.slot.lock().unwrap() = Some(value);
+        self.cv.notify_one();
+    }
+
+    pub fn wait(&self, timeout: Duration) -> Option<T> {
+        let slot = self.slot.lock().unwrap();
+        let (mut slot, _) = self
+            .cv
+            .wait_timeout_while(slot, timeout, |s| s.is_none())
+            .unwrap();
+        slot.take()
+    }
+}
+
+impl<T> Default for Latest<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct Shared {
+    pub settings: RwLock<Settings>,
+    pub detections: Mutex<Option<DetectionSet>>,
+    pub preview: Mutex<Option<RawFrame>>,
+    pub stats: Mutex<Stats>,
+    pub model: Mutex<ModelStatus>,
+    pub model_reload: AtomicU64,
+    pub running: AtomicBool,
+    pub paused: AtomicBool,
+    pub exit: AtomicBool,
+}
+
+impl Shared {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            settings: RwLock::new(Settings::default()),
+            detections: Mutex::new(None),
+            preview: Mutex::new(None),
+            stats: Mutex::new(Stats::default()),
+            model: Mutex::new(ModelStatus::Empty),
+            model_reload: AtomicU64::new(0),
+            running: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            exit: AtomicBool::new(false),
+        })
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        self.exit.load(Ordering::Relaxed)
+    }
+
+    pub fn settings_snapshot(&self) -> Settings {
+        self.settings.read().unwrap().clone()
+    }
+
+    pub fn set_stats(&self, f: impl FnOnce(&mut Stats)) {
+        f(&mut self.stats.lock().unwrap());
+    }
+}
