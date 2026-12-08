@@ -1,14 +1,13 @@
 // Aiming worker: picks a target from the latest detections, smooths the
 // movement (wind mouse or linear) and sends relative mouse input via Win32.
 use crate::shared::{Settings, Shared, WINDOW_TITLE};
+use crate::win_input::send_mouse as send_move;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const INPUT_MOUSE: u32 = 0;
-const MOUSEEVENTF_MOVE: u32 = 0x0001;
 const VK_LBUTTON: i32 = 0x01;
 const VK_RBUTTON: i32 = 0x02;
 const VK_XBUTTON1: i32 = 0x05;
@@ -19,27 +18,8 @@ const VK_F4: i32 = 0x73;
 const VK_F5: i32 = 0x74;
 const VK_F9: i32 = 0x78;
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct MouseInput {
-    dx: i32,
-    dy: i32,
-    mouse_data: u32,
-    flags: u32,
-    time: u32,
-    extra_info: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Input {
-    input_type: u32,
-    mi: MouseInput,
-}
-
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
     fn GetAsyncKeyState(vk: i32) -> i16;
     fn GetForegroundWindow() -> isize;
     fn GetWindowTextW(hwnd: isize, text: *mut u16, max: i32) -> i32;
@@ -226,7 +206,7 @@ fn run(shared: Arc<Shared>) {
         }
 
         let point = if frame_w > 0 && frame_h > 0 {
-            state.aim_point(now, lead_seconds)
+            state.predicted(now, lead_seconds)
         } else {
             None
         };
@@ -440,7 +420,7 @@ fn pick_target(
     // what stops the target from flipping between boxes.
     let reference = reference.map(|(x, y)| (x as f32, y as f32));
     let (bx, by) = reference.unwrap_or((cx, cy));
-    const GATE: f32 = 140.0;
+    const ASSOCIATION_GATE_PX: f32 = 140.0;
 
     let mut best: Option<(u8, f32, f32, f32, usize)> = None; // (priority, ref_d2, x, y, class)
     for det in &set.items {
@@ -457,7 +437,7 @@ fn pick_target(
             continue;
         }
         let ref_d2 = (x - bx) * (x - bx) + (y - by) * (y - by);
-        if reference.is_some() && ref_d2 > GATE * GATE {
+        if reference.is_some() && ref_d2 > ASSOCIATION_GATE_PX * ASSOCIATION_GATE_PX {
             continue;
         }
         let priority = if settings.prefer_head && det.class == settings.head_class {
@@ -560,10 +540,6 @@ impl AimState {
             .as_ref()
             .filter(|track| now.duration_since(track.last_seen) < TRACK_HOLD)
             .map(|track| track.predict(lead_seconds))
-    }
-
-    fn aim_point(&self, now: Instant, lead_seconds: f64) -> Option<(f64, f64)> {
-        self.predicted(now, lead_seconds)
     }
 
     fn on_candidate(&mut self, x: f32, y: f32, class: usize, published: Instant, now: Instant) {
@@ -715,19 +691,6 @@ fn trigger_down(button: u8) -> bool {
 
 fn key_down(vk: i32) -> bool {
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
-}
-
-fn send_move(dx: i32, dy: i32) -> bool {
-    let input = Input {
-        input_type: INPUT_MOUSE,
-        mi: MouseInput {
-            dx,
-            dy,
-            flags: MOUSEEVENTF_MOVE,
-            ..Default::default()
-        },
-    };
-    unsafe { SendInput(1, &input, std::mem::size_of::<Input>() as i32) == 1 }
 }
 
 fn set_aim_status(shared: &Shared, status: &str) {

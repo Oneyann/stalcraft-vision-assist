@@ -23,51 +23,7 @@ const RID_INPUT: u32 = 0x1000_0003;
 const RIDEV_INPUTSINK: u32 = 0x100;
 const RIM_TYPEMOUSE: u32 = 0;
 
-const INPUT_MOUSE: u32 = 0;
-const INPUT_KEYBOARD: u32 = 1;
-const MOUSEEVENTF_MOVE: u32 = 0x0001;
-const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
-const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
-const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
-const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
-const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
-const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
-const KEYEVENTF_KEYUP: u32 = 0x0002;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct MouseInput {
-    dx: i32,
-    dy: i32,
-    mouse_data: u32,
-    flags: u32,
-    time: u32,
-    extra_info: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct KeybdInput {
-    vk: u16,
-    scan: u16,
-    flags: u32,
-    time: u32,
-    extra_info: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-union InputUnion {
-    mi: MouseInput,
-    ki: KeybdInput,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Input {
-    input_type: u32,
-    data: InputUnion,
-}
+use crate::win_input::{send_button, send_key, send_mouse};
 
 #[repr(C)]
 struct RawInputDevice {
@@ -119,7 +75,6 @@ unsafe extern "system" {
         header_size: u32,
     ) -> u32;
     fn RegisterRawInputDevices(devices: *const RawInputDevice, count: u32, size: u32) -> i32;
-    fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -375,50 +330,12 @@ pub fn stop_play() {
 }
 
 fn send(ev: Ev) {
-    let input = match ev {
-        Ev::Move { dx, dy } => Input {
-            input_type: INPUT_MOUSE,
-            data: InputUnion {
-                mi: MouseInput {
-                    dx,
-                    dy,
-                    flags: MOUSEEVENTF_MOVE,
-                    ..Default::default()
-                },
-            },
-        },
-        Ev::Button { button, down } => {
-            let flags = match (button, down) {
-                (0, true) => MOUSEEVENTF_LEFTDOWN,
-                (0, false) => MOUSEEVENTF_LEFTUP,
-                (1, true) => MOUSEEVENTF_RIGHTDOWN,
-                (1, false) => MOUSEEVENTF_RIGHTUP,
-                (_, true) => MOUSEEVENTF_MIDDLEDOWN,
-                (_, false) => MOUSEEVENTF_MIDDLEUP,
-            };
-            Input {
-                input_type: INPUT_MOUSE,
-                data: InputUnion {
-                    mi: MouseInput {
-                        flags,
-                        ..Default::default()
-                    },
-                },
-            }
+    match ev {
+        Ev::Move { dx, dy } => {
+            send_mouse(dx, dy);
         }
-        Ev::Key { vk, down } => Input {
-            input_type: INPUT_KEYBOARD,
-            data: InputUnion {
-                ki: KeybdInput {
-                    vk,
-                    flags: if down { 0 } else { KEYEVENTF_KEYUP },
-                    ..Default::default()
-                },
-            },
-        },
-    };
-    unsafe {
-        SendInput(1, &input, std::mem::size_of::<Input>() as i32);
+        Ev::Button { button, down } => send_button(button, down),
+        Ev::Key { vk, down } => send_key(vk, down),
     }
 }
 

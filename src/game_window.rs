@@ -2,8 +2,13 @@
 // its client area instead of the centre of the monitor. In windowed mode the
 // title bar and borders shift the game's crosshair away from the monitor
 // centre, which made the overlay crosshair look misplaced.
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+
+/// (window title substring, when, client centre) of the last lookup.
+static CACHE: Mutex<Option<(String, Instant, Option<(i32, i32)>)>> = Mutex::new(None);
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClientRect, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
@@ -55,10 +60,27 @@ struct Search<'a> {
 
 /// Screen coordinates of the client-area centre of the first visible window
 /// whose title contains `needle` (case-insensitive).
+///
+/// The aim loop calls this every millisecond, so the result is cached for a
+/// moment: enumerating every window at 1 kHz would waste a whole core.
 pub fn client_center(needle: &str) -> Option<(i32, i32)> {
     if needle.trim().is_empty() {
         return None;
     }
+    {
+        let cache = CACHE.lock().unwrap();
+        if let Some((key, at, value)) = cache.as_ref() {
+            if key == needle && at.elapsed() < Duration::from_millis(500) {
+                return *value;
+            }
+        }
+    }
+    let value = find_client_center(needle);
+    *CACHE.lock().unwrap() = Some((needle.to_string(), Instant::now(), value));
+    value
+}
+
+fn find_client_center(needle: &str) -> Option<(i32, i32)> {
     let mut search = Search {
         needle,
         found: None,

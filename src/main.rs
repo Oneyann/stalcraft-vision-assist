@@ -7,6 +7,7 @@ mod game_window;
 mod macros;
 mod overlay;
 mod shared;
+mod win_input;
 
 use eframe::egui;
 use shared::{Latest, ModelStatus, RawFrame, Shared, Stats};
@@ -169,458 +170,502 @@ impl App {
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(4.0);
-            ui.heading("Модель");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.settings.model_path)
-                    .hint_text("путь к .onnx (можно перетащить файл в окно)")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal(|ui| {
-                if ui.button("Выбрать .onnx…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("ONNX model", &["onnx"])
-                        .pick_file()
-                    {
-                        self.settings.model_path = path.display().to_string();
+            egui::CollapsingHeader::new("Модель")
+                .default_open(true)
+                .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.model_path)
+                        .hint_text("путь к .onnx (можно перетащить файл в окно)")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Выбрать .onnx…").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("ONNX model", &["onnx"])
+                            .pick_file()
+                        {
+                            self.settings.model_path = path.display().to_string();
+                        }
                     }
-                }
-                if ui.button("Сбросить").clicked() {
-                    self.settings.model_path.clear();
-                }
+                    if ui.button("Сбросить").clicked() {
+                        self.settings.model_path.clear();
+                    }
+                    if ui
+                        .button("⟳")
+                        .on_hover_text("Перезагрузить модель")
+                        .clicked()
+                    {
+                        self.shared.model_reload.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
                 if ui
-                    .button("⟳")
-                    .on_hover_text("Перезагрузить модель")
-                    .clicked()
+                    .checkbox(&mut self.settings.use_gpu, "GPU (DirectML), при ошибке - CPU")
+                    .changed()
                 {
                     self.shared.model_reload.fetch_add(1, Ordering::Relaxed);
                 }
-            });
-            if ui
-                .checkbox(&mut self.settings.use_gpu, "GPU (DirectML), при ошибке - CPU")
-                .changed()
-            {
-                self.shared.model_reload.fetch_add(1, Ordering::Relaxed);
-            }
 
-            let status = self.shared.model.lock().unwrap().clone();
-            match status {
-                ModelStatus::Empty => {
-                    ui.colored_label(egui::Color32::GRAY, "Модель не выбрана");
-                }
-                ModelStatus::Loading(path) => {
-                    ui.colored_label(egui::Color32::YELLOW, format!("Загрузка: {path}…"));
-                }
-                ModelStatus::Loaded(info) => {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(90, 220, 120),
-                        format!("Загружена: {} [{}]", short_path(&info.path), info.device),
-                    );
-                    ui.label(format!("Вход: {:?}", info.input));
-                    for (name, shape) in &info.outputs {
-                        ui.label(format!("Выход «{name}»: {shape:?}"));
+                let status = self.shared.model.lock().unwrap().clone();
+                match status {
+                    ModelStatus::Empty => {
+                        ui.colored_label(egui::Color32::GRAY, "Модель не выбрана");
+                    }
+                    ModelStatus::Loading(path) => {
+                        ui.colored_label(egui::Color32::YELLOW, format!("Загрузка: {path}…"));
+                    }
+                    ModelStatus::Loaded(info) => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(90, 220, 120),
+                            format!("Загружена: {} [{}]", short_path(&info.path), info.device),
+                        );
+                        ui.label(format!("Вход: {:?}", info.input));
+                        for (name, shape) in &info.outputs {
+                            ui.label(format!("Выход «{name}»: {shape:?}"));
+                        }
+                    }
+                    ModelStatus::Error(err) => {
+                        ui.colored_label(egui::Color32::from_rgb(255, 100, 100), format!("Ошибка: {err}"));
                     }
                 }
-                ModelStatus::Error(err) => {
-                    ui.colored_label(egui::Color32::from_rgb(255, 100, 100), format!("Ошибка: {err}"));
-                }
-            }
-
-            ui.separator();
-            ui.heading("Захват");
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("monitor")
-                    .selected_text(
-                        self.monitors
-                            .get(self.settings.monitor_index)
-                            .map(|m| format!("{} ({}×{})", m.name, m.width, m.height))
-                            .unwrap_or_else(|| "монитор не выбран".to_string()),
-                    )
-                    .show_ui(ui, |ui| {
-                        for (index, m) in self.monitors.iter().enumerate() {
-                            ui.selectable_value(
-                                &mut self.settings.monitor_index,
-                                index,
-                                format!("{} ({}×{})", m.name, m.width, m.height),
-                            );
-                        }
-                    });
-                if ui.button("⟳").clicked() {
-                    self.refresh_monitors();
-                }
             });
-            if !self.monitor_error.is_empty() {
-                ui.colored_label(egui::Color32::from_rgb(255, 100, 100), &self.monitor_error);
-            }
-            ui.horizontal(|ui| {
-                ui.label("Центр прицела:");
-                egui::ComboBox::from_id_salt("game_window")
-                    .selected_text(if self.settings.game_window.is_empty() {
-                        "центр монитора".to_string()
-                    } else {
-                        self.settings.game_window.clone()
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.settings.game_window,
-                            String::new(),
-                            "центр монитора",
-                        );
-                        for title in &self.windows {
+            ui.separator();
+            egui::CollapsingHeader::new("Захват")
+                .default_open(true)
+                .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("monitor")
+                        .selected_text(
+                            self.monitors
+                                .get(self.settings.monitor_index)
+                                .map(|m| format!("{} ({}×{})", m.name, m.width, m.height))
+                                .unwrap_or_else(|| "монитор не выбран".to_string()),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (index, m) in self.monitors.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut self.settings.monitor_index,
+                                    index,
+                                    format!("{} ({}×{})", m.name, m.width, m.height),
+                                );
+                            }
+                        });
+                    if ui.button("⟳").clicked() {
+                        self.refresh_monitors();
+                    }
+                });
+                if !self.monitor_error.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(255, 100, 100), &self.monitor_error);
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Центр прицела:");
+                    egui::ComboBox::from_id_salt("game_window")
+                        .selected_text(if self.settings.game_window.is_empty() {
+                            "центр монитора".to_string()
+                        } else {
+                            self.settings.game_window.clone()
+                        })
+                        .show_ui(ui, |ui| {
                             ui.selectable_value(
                                 &mut self.settings.game_window,
-                                title.clone(),
-                                title,
+                                String::new(),
+                                "центр монитора",
                             );
-                        }
-                    });
-                if ui.button("⟳").clicked() {
-                    self.windows = game_window::list_windows();
-                }
-            });
-            ui.label(
-                egui::RichText::new(
-                    "Выбери окно игры, если игра в оконном режиме: перекрестие берётся из центра её клиентской области.",
-                )
-                .small()
-                .color(egui::Color32::GRAY),
-            );
-            ui.add(egui::Slider::new(&mut self.settings.capture_fps, 5..=240).text("FPS захвата"));
-            ui.checkbox(&mut self.settings.overlay_enabled, "Оверлей поверх экрана (отладка)");
-            ui.checkbox(
-                &mut self.settings.collect_enabled,
-                "Собирать спорные кадры для дообучения",
-            );
-            ui.label(
-                egui::RichText::new(format!(
-                    "F4 - кадр с разметкой · F5 - кадр-негатив → {}",
-                    self.settings.collect_dir
-                ))
-                .small()
-                .color(egui::Color32::GRAY),
-            );
-            ui.label(
-                egui::RichText::new("Игра должна быть в оконном/безрамочном режиме")
-                    .small()
-                    .color(egui::Color32::GRAY),
-            );
-
-            ui.separator();
-            ui.heading("Детектор");
-            ui.add(egui::Slider::new(&mut self.settings.confidence, 0.05..=0.95).text("Порог уверенности"));
-            ui.add(egui::Slider::new(&mut self.settings.nms, 0.1..=0.9).text("Порог NMS"));
-            ui.add(egui::Slider::new(&mut self.settings.max_detections, 1..=300).text("Макс. детекций"));
-            ui.horizontal(|ui| {
-                ui.label("Классов в модели (0 = авто):");
-                ui.add(egui::DragValue::new(&mut self.settings.class_count).range(0..=1000));
-            });
-            ui.add(egui::Slider::new(&mut self.settings.detection_size, 160..=1280).text("Размер входа (если динамический)"));
-            ui.checkbox(&mut self.settings.letterbox, "Letterbox (сохранять пропорции, как при обучении YOLO)");
-
-            ui.separator();
-            ui.heading("Фильтр ложных объектов");
-            ui.add(
-                egui::Slider::new(&mut self.settings.min_box_height_percent, 0.5..=15.0)
-                    .text("Мин. высота, % экрана"),
-            );
-            ui.add(
-                egui::Slider::new(&mut self.settings.max_box_height_percent, 20.0..=100.0)
-                    .text("Макс. высота, % экрана"),
-            );
-            ui.add(
-                egui::Slider::new(&mut self.settings.min_box_aspect, 0.05..=1.0)
-                    .text("Мин. ширина/высота"),
-            );
-            ui.add(
-                egui::Slider::new(&mut self.settings.max_box_aspect, 0.3..=3.0)
-                    .text("Макс. ширина/высота"),
-            );
-            ui.label(
-                egui::RichText::new("Рамки других классов и непохожие на игрока отбрасываются")
-                    .small()
-                    .color(egui::Color32::GRAY),
-            );
-            ui.checkbox(
-                &mut self.settings.temporal_enabled,
-                "Временной фильтр + адаптация порогов во время игры",
-            );
-            ui.add(
-                egui::Slider::new(&mut self.settings.temporal_new_conf_boost, 0.0..=0.4)
-                    .text("Доп. порог для новой цели"),
-            );
-
-            ui.separator();
-            ui.heading("Цель");
-            ui.horizontal(|ui| {
-                ui.label("Класс головы:");
-                ui.add(egui::DragValue::new(&mut self.settings.head_class).range(0..=999));
-                ui.label("Класс тела:");
-                ui.add(egui::DragValue::new(&mut self.settings.body_class).range(0..=999));
-            });
-            ui.label(
-                egui::RichText::new("Модель test_v16i_b: 0 = голова, 1 = тело/броня")
-                    .small()
-                    .color(egui::Color32::GRAY),
-            );
-            ui.checkbox(&mut self.settings.prefer_head, "Приоритет головы");
-            ui.add(egui::Slider::new(&mut self.settings.body_y_offset, -0.5..=0.5).text("Смещение точки по телу"));
-            ui.add(egui::Slider::new(&mut self.settings.fov_percent, 5.0..=100.0).text("FOV, % экрана"));
-            ui.horizontal(|ui| {
-                ui.label("Кнопка наведения:");
-                egui::ComboBox::from_id_salt("trigger")
-                    .selected_text(match self.settings.trigger_button {
-                        1 => "ПКМ",
-                        2 => "Боковая мышь",
-                        3 => "Alt",
-                        4 => "Всегда",
-                        _ => "ЛКМ",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.settings.trigger_button, 0, "ЛКМ");
-                        ui.selectable_value(&mut self.settings.trigger_button, 1, "ПКМ");
-                        ui.selectable_value(&mut self.settings.trigger_button, 2, "Боковая мышь");
-                        ui.selectable_value(&mut self.settings.trigger_button, 3, "Alt");
-                        ui.selectable_value(&mut self.settings.trigger_button, 4, "Всегда");
-                    });
-            });
-            ui.checkbox(&mut self.settings.aim_in_active_window, "Наводить при активном окне программы (тест)");
-
-            ui.separator();
-            ui.heading("Движение");
-            ui.checkbox(&mut self.settings.wind_enabled, "Wind mouse");
-            if self.settings.wind_enabled {
-                ui.add(egui::Slider::new(&mut self.settings.wind_g, 0.0..=30.0).text("G"));
-                ui.add(egui::Slider::new(&mut self.settings.wind_w, 0.0..=20.0).text("W"));
-                ui.add(egui::Slider::new(&mut self.settings.wind_m, 0.5..=30.0).text("M"));
-                ui.add(egui::Slider::new(&mut self.settings.wind_d, 1.0..=50.0).text("D"));
-            } else {
-                ui.add(
-                    egui::Slider::new(&mut self.settings.aim_speed, 0.05..=1.0)
-                        .text("Доля поправки за кадр"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.settings.deadzone_px, 4.0..=40.0)
-                        .text("Мёртвая зона, px"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.settings.max_step, 1.0..=60.0)
-                        .text("Лимит за кадр"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.settings.step_per_tick, 1.0..=4.0)
-                        .text("Счётчиков за тик (плавность)"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.settings.lead_ms, 0.0..=200.0)
-                        .text("Упреждение, мс"),
-                );
-            }
-
-            ui.separator();
-            ui.heading("Отдача (anti-recoil) по оружию");
-            ui.checkbox(
-                &mut self.settings.anti_recoil_enabled,
-                "Тянуть вниз при стрельбе без видимой цели",
-            );
-            // F9 in game changes this index; everything below edits that profile.
-            let mut selected = self
-                .shared
-                .active_profile
-                .load(Ordering::Relaxed)
-                .min(self.settings.recoil_profiles.len().saturating_sub(1));
-            // Measurement result from the detector: convert px/s into counts
-            // with the calibrated sensitivity and store it in this profile.
-            if let Some(px) = self.shared.stats.lock().unwrap().recoil_measured_px.take() {
-                // Recoil is vertical, so it uses the vertical sensitivity.
-                let sens = self.settings.sens_y_px_per_count;
-                if sens > 0.005 {
-                    let counts = (px / sens).clamp(0.0, 300.0);
-                    if let Some(profile) = self.settings.recoil_profiles.get_mut(selected) {
-                        profile.pull = counts;
+                            for title in &self.windows {
+                                ui.selectable_value(
+                                    &mut self.settings.game_window,
+                                    title.clone(),
+                                    title,
+                                );
+                            }
+                        });
+                    if ui.button("⟳").clicked() {
+                        self.windows = game_window::list_windows();
                     }
-                    self.settings.anti_recoil_enabled = true;
-                    self.recoil_note =
-                        format!("отдача ≈ {px:.0} px/с = {counts:.0} счётчиков/с — профиль обновлён");
-                    save_recoil_profiles(&self.settings.recoil_profiles);
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Выбери окно игры, если игра в оконном режиме: перекрестие берётся из центра её клиентской области.",
+                    )
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
+                ui.add(egui::Slider::new(&mut self.settings.capture_fps, 5..=240).text("FPS захвата"));
+                ui.checkbox(&mut self.settings.overlay_enabled, "Оверлей поверх экрана (отладка)");
+                ui.checkbox(
+                    &mut self.settings.collect_enabled,
+                    "Собирать спорные кадры для дообучения",
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "F4 - кадр с разметкой · F5 - кадр-негатив → {}",
+                        self.settings.collect_dir
+                    ))
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
+                ui.label(
+                    egui::RichText::new("Игра должна быть в оконном/безрамочном режиме")
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+            });
+            ui.separator();
+            egui::CollapsingHeader::new("Детектор")
+                .default_open(false)
+                .show(ui, |ui| {
+                ui.add(egui::Slider::new(&mut self.settings.confidence, 0.05..=0.95).text("Порог уверенности"));
+                ui.add(egui::Slider::new(&mut self.settings.nms, 0.1..=0.9).text("Порог NMS"));
+                ui.add(egui::Slider::new(&mut self.settings.max_detections, 1..=300).text("Макс. детекций"));
+                ui.horizontal(|ui| {
+                    ui.label("Классов в модели (0 = авто):");
+                    ui.add(egui::DragValue::new(&mut self.settings.class_count).range(0..=1000));
+                });
+                ui.add(egui::Slider::new(&mut self.settings.detection_size, 160..=1280).text("Размер входа (если динамический)"));
+                ui.checkbox(&mut self.settings.letterbox, "Letterbox (сохранять пропорции, как при обучении YOLO)");
+            });
+            ui.separator();
+            egui::CollapsingHeader::new("Фильтр ложных объектов")
+                .default_open(false)
+                .show(ui, |ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.settings.min_box_height_percent, 0.5..=15.0)
+                        .text("Мин. высота, % экрана"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.settings.max_box_height_percent, 20.0..=100.0)
+                        .text("Макс. высота, % экрана"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.settings.min_box_aspect, 0.05..=1.0)
+                        .text("Мин. ширина/высота"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.settings.max_box_aspect, 0.3..=3.0)
+                        .text("Макс. ширина/высота"),
+                );
+                ui.label(
+                    egui::RichText::new("Рамки других классов и непохожие на игрока отбрасываются")
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+                ui.checkbox(
+                    &mut self.settings.temporal_enabled,
+                    "Временной фильтр + адаптация порогов во время игры",
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.settings.temporal_new_conf_boost, 0.0..=0.4)
+                        .text("Доп. порог для новой цели"),
+                );
+            });
+            ui.separator();
+            egui::CollapsingHeader::new("Цель")
+                .default_open(true)
+                .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Класс головы:");
+                    ui.add(egui::DragValue::new(&mut self.settings.head_class).range(0..=999));
+                    ui.label("Класс тела:");
+                    ui.add(egui::DragValue::new(&mut self.settings.body_class).range(0..=999));
+                });
+                ui.label(
+                    egui::RichText::new("Модель test_v16i_b: 0 = голова, 1 = тело/броня")
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+                ui.checkbox(&mut self.settings.prefer_head, "Приоритет головы");
+                ui.add(egui::Slider::new(&mut self.settings.body_y_offset, -0.5..=0.5).text("Смещение точки по телу"));
+                ui.add(egui::Slider::new(&mut self.settings.fov_percent, 5.0..=100.0).text("FOV, % экрана"));
+                ui.horizontal(|ui| {
+                    ui.label("Кнопка наведения:");
+                    egui::ComboBox::from_id_salt("trigger")
+                        .selected_text(match self.settings.trigger_button {
+                            1 => "ПКМ",
+                            2 => "Боковая мышь",
+                            3 => "Alt",
+                            4 => "Всегда",
+                            _ => "ЛКМ",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.settings.trigger_button, 0, "ЛКМ");
+                            ui.selectable_value(&mut self.settings.trigger_button, 1, "ПКМ");
+                            ui.selectable_value(&mut self.settings.trigger_button, 2, "Боковая мышь");
+                            ui.selectable_value(&mut self.settings.trigger_button, 3, "Alt");
+                            ui.selectable_value(&mut self.settings.trigger_button, 4, "Всегда");
+                        });
+                });
+                ui.checkbox(&mut self.settings.aim_in_active_window, "Наводить при активном окне программы (тест)");
+            });
+            ui.separator();
+            egui::CollapsingHeader::new("Движение")
+                .default_open(true)
+                .show(ui, |ui| {
+                ui.checkbox(&mut self.settings.wind_enabled, "Wind mouse");
+                if self.settings.wind_enabled {
+                    ui.add(egui::Slider::new(&mut self.settings.wind_g, 0.0..=30.0).text("G"));
+                    ui.add(egui::Slider::new(&mut self.settings.wind_w, 0.0..=20.0).text("W"));
+                    ui.add(egui::Slider::new(&mut self.settings.wind_m, 0.5..=30.0).text("M"));
+                    ui.add(egui::Slider::new(&mut self.settings.wind_d, 1.0..=50.0).text("D"));
                 } else {
-                    self.recoil_note = format!(
-                        "отдача ≈ {px:.0} px/с. Сначала откалибруй чувствительность, чтобы перевести в счётчики."
+                    ui.add(
+                        egui::Slider::new(&mut self.settings.aim_speed, 0.05..=1.0)
+                            .text("Доля поправки за кадр"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.settings.deadzone_px, 4.0..=40.0)
+                            .text("Мёртвая зона, px"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.settings.max_step, 1.0..=60.0)
+                            .text("Лимит за кадр"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.settings.step_per_tick, 1.0..=4.0)
+                            .text("Счётчиков за тик (плавность)"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.settings.lead_ms, 0.0..=200.0)
+                            .text("Упреждение, мс"),
                     );
                 }
-            }
-            let mut changed = false;
-            ui.horizontal(|ui| {
-                ui.label("Профиль:");
-                egui::ComboBox::from_id_salt("recoil_profile")
-                    .selected_text(
-                        self.settings
-                            .recoil_profiles
-                            .get(selected)
-                            .map(|p| p.name.clone())
-                            .unwrap_or_else(|| "нет".to_string()),
-                    )
-                    .show_ui(ui, |ui| {
-                        for (index, profile) in self.settings.recoil_profiles.iter().enumerate() {
-                            ui.selectable_value(&mut selected, index, &profile.name);
+            });
+            ui.separator();
+            egui::CollapsingHeader::new("Отдача (anti-recoil) по оружию")
+                .default_open(false)
+                .show(ui, |ui| {
+                ui.checkbox(
+                    &mut self.settings.anti_recoil_enabled,
+                    "Тянуть вниз при стрельбе без видимой цели",
+                );
+                // F9 in game changes this index; everything below edits that profile.
+                let mut selected = self
+                    .shared
+                    .active_profile
+                    .load(Ordering::Relaxed)
+                    .min(self.settings.recoil_profiles.len().saturating_sub(1));
+                // Measurement result from the detector: convert px/s into counts
+                // with the calibrated sensitivity and store it in this profile.
+                if let Some(px) = self.shared.stats.lock().unwrap().recoil_measured_px.take() {
+                    // Recoil is vertical, so it uses the vertical sensitivity.
+                    let sens = self.settings.sens_y_px_per_count;
+                    if sens > 0.005 {
+                        let counts = (px / sens).clamp(0.0, 300.0);
+                        if let Some(profile) = self.settings.recoil_profiles.get_mut(selected) {
+                            profile.pull = counts;
                         }
-                    });
-                if ui.button("＋").on_hover_text("Добавить оружие").clicked() {
-                    let name = format!("Оружие {}", self.settings.recoil_profiles.len() + 1);
-                    self.settings.recoil_profiles.push(shared::RecoilProfile {
-                        name,
-                        ..Default::default()
-                    });
-                    selected = self.settings.recoil_profiles.len() - 1;
-                    changed = true;
-                }
-                if ui
-                    .add_enabled(self.settings.recoil_profiles.len() > 1, egui::Button::new("−"))
-                    .on_hover_text("Удалить профиль")
-                    .clicked()
-                {
-                    self.settings.recoil_profiles.remove(selected);
-                    selected = selected.min(self.settings.recoil_profiles.len() - 1);
-                    changed = true;
-                }
-                ui.label(
-                    egui::RichText::new("F9 - следующее оружие")
-                        .small()
-                        .color(egui::Color32::GRAY),
-                );
-            });
-            if selected != self.shared.active_profile.load(Ordering::Relaxed) {
-                self.shared.active_profile.store(selected, Ordering::Relaxed);
-            }
-            if let Some(profile) = self.settings.recoil_profiles.get_mut(selected) {
-                changed |= ui
-                    .add(egui::TextEdit::singleline(&mut profile.name).hint_text("название оружия"))
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut profile.pull, 0.0..=300.0).text("Тяга, счётчиков/с"))
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut profile.strength, 0.1..=2.0).text("Сила"))
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut profile.ramp_ms, 0.0..=600.0).text("Разгон, мс"))
-                    .changed();
-            }
-            if changed {
-                save_recoil_profiles(&self.settings.recoil_profiles);
-            }
-            let measuring = self.shared.measure_recoil.load(Ordering::Relaxed);
-            ui.horizontal(|ui| {
-                let ready = self.shared.running.load(Ordering::Relaxed)
-                    && !measuring
-                    && !self.shared.calibrating.load(Ordering::Relaxed);
-                if ui
-                    .add_enabled(ready, egui::Button::new("Замерить отдачу"))
-                    .on_hover_text("Стреляй в стену, не двигая мышь, пока идёт замер")
-                    .clicked()
-                {
-                    self.recoil_note.clear();
-                    self.shared.measure_recoil.store(true, Ordering::Relaxed);
-                }
-                if measuring {
-                    ui.label("замер… держи огонь, мышь не двигай");
-                }
-            });
-            if !self.recoil_note.is_empty() {
-                ui.label(
-                    egui::RichText::new(&self.recoil_note)
-                        .small()
-                        .color(egui::Color32::GRAY),
-                );
-            }
-            ui.label(
-                egui::RichText::new(
-                    "Стреляй в стену: ползёт вверх - увеличь тягу, вниз - уменьши. При видимой цели aim сам гасит отдачу.",
-                )
-                .small()
-                .color(egui::Color32::GRAY),
-            );
-
-            ui.separator();
-            ui.heading("Калибровка чувствительности");
-            // Handoff from the aim thread: it measures, we store it here.
-            if let Some((mx, my)) = self.shared.stats.lock().unwrap().calibrated_sens.take() {
-                self.settings.sens_x_px_per_count = mx;
-                self.settings.sens_y_px_per_count = my;
-            }
-            ui.horizontal(|ui| {
-                let busy = self.shared.calibrating.load(Ordering::Relaxed);
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Калибровать"))
-                    .on_hover_text("Сначала «Старт», затем наведись на игрока в игре")
-                    .clicked()
-                {
-                    self.shared.calibrating.store(true, Ordering::Relaxed);
-                }
-                ui.label(
-                    if self.settings.sens_x_px_per_count > 0.0
-                        || self.settings.sens_y_px_per_count > 0.0
-                    {
-                        format!(
-                            "X {:.3} · Y {:.3} px/счётчик",
-                            self.settings.sens_x_px_per_count, self.settings.sens_y_px_per_count
-                        )
+                        self.settings.anti_recoil_enabled = true;
+                        self.recoil_note =
+                            format!("отдача ≈ {px:.0} px/с = {counts:.0} счётчиков/с — профиль обновлён");
+                        save_recoil_profiles(&self.settings.recoil_profiles);
                     } else {
-                        "не измерено".to_string()
-                    },
+                        self.recoil_note = format!(
+                            "отдача ≈ {px:.0} px/с. Сначала откалибруй чувствительность, чтобы перевести в счётчики."
+                        );
+                    }
+                }
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("Профиль:");
+                    egui::ComboBox::from_id_salt("recoil_profile")
+                        .selected_text(
+                            self.settings
+                                .recoil_profiles
+                                .get(selected)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| "нет".to_string()),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (index, profile) in self.settings.recoil_profiles.iter().enumerate() {
+                                ui.selectable_value(&mut selected, index, &profile.name);
+                            }
+                        });
+                    if ui.button("＋").on_hover_text("Добавить оружие").clicked() {
+                        let name = format!("Оружие {}", self.settings.recoil_profiles.len() + 1);
+                        self.settings.recoil_profiles.push(shared::RecoilProfile {
+                            name,
+                            ..Default::default()
+                        });
+                        selected = self.settings.recoil_profiles.len() - 1;
+                        changed = true;
+                    }
+                    if ui
+                        .add_enabled(self.settings.recoil_profiles.len() > 1, egui::Button::new("−"))
+                        .on_hover_text("Удалить профиль")
+                        .clicked()
+                    {
+                        self.settings.recoil_profiles.remove(selected);
+                        selected = selected.min(self.settings.recoil_profiles.len() - 1);
+                        changed = true;
+                    }
+                    ui.label(
+                        egui::RichText::new("F9 - следующее оружие")
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                });
+                if selected != self.shared.active_profile.load(Ordering::Relaxed) {
+                    self.shared.active_profile.store(selected, Ordering::Relaxed);
+                }
+                if let Some(profile) = self.settings.recoil_profiles.get_mut(selected) {
+                    changed |= ui
+                        .add(egui::TextEdit::singleline(&mut profile.name).hint_text("название оружия"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut profile.pull, 0.0..=300.0).text("Тяга, счётчиков/с"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut profile.strength, 0.1..=2.0).text("Сила"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut profile.ramp_ms, 0.0..=600.0).text("Разгон, мс"))
+                        .changed();
+                }
+                if changed {
+                    save_recoil_profiles(&self.settings.recoil_profiles);
+                }
+                let measuring = self.shared.measure_recoil.load(Ordering::Relaxed);
+                ui.horizontal(|ui| {
+                    let ready = self.shared.running.load(Ordering::Relaxed)
+                        && !measuring
+                        && !self.shared.calibrating.load(Ordering::Relaxed);
+                    if ui
+                        .add_enabled(ready, egui::Button::new("Замерить отдачу"))
+                        .on_hover_text("Стреляй в стену, не двигая мышь, пока идёт замер")
+                        .clicked()
+                    {
+                        self.recoil_note.clear();
+                        self.shared.measure_recoil.store(true, Ordering::Relaxed);
+                    }
+                    if measuring {
+                        ui.label("замер… держи огонь, мышь не двигай");
+                    }
+                });
+                if !self.recoil_note.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&self.recoil_note)
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Стреляй в стену: ползёт вверх - увеличь тягу, вниз - уменьши. При видимой цели aim сам гасит отдачу.",
+                    )
+                    .small()
+                    .color(egui::Color32::GRAY),
                 );
             });
-            ui.label(
-                egui::RichText::new(
-                    "Программа сама отправит пробные движения и измерит отклик игры. 0 = старый режим.",
-                )
-                .small()
-                .color(egui::Color32::GRAY),
-            );
+            ui.separator();
+            egui::CollapsingHeader::new("Калибровка чувствительности")
+                .default_open(false)
+                .show(ui, |ui| {
+                // Handoff from the aim thread: it measures, we store it here.
+                if let Some((mx, my)) = self.shared.stats.lock().unwrap().calibrated_sens.take() {
+                    self.settings.sens_x_px_per_count = mx;
+                    self.settings.sens_y_px_per_count = my;
+                }
+                ui.horizontal(|ui| {
+                    let busy = self.shared.calibrating.load(Ordering::Relaxed);
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Калибровать"))
+                        .on_hover_text("Сначала «Старт», затем наведись на игрока в игре")
+                        .clicked()
+                    {
+                        self.shared.calibrating.store(true, Ordering::Relaxed);
+                    }
+                    ui.label(
+                        if self.settings.sens_x_px_per_count > 0.0
+                            || self.settings.sens_y_px_per_count > 0.0
+                        {
+                            format!(
+                                "X {:.3} · Y {:.3} px/счётчик",
+                                self.settings.sens_x_px_per_count, self.settings.sens_y_px_per_count
+                            )
+                        } else {
+                            "не измерено".to_string()
+                        },
+                    );
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Программа сама отправит пробные движения и измерит отклик игры. 0 = старый режим.",
+                    )
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
+            });
+            ui.separator();
+            self.section_macros(ui);
 
             ui.separator();
-            ui.heading("Макросы (запись и повтор)");
-            macros::set_dir(&self.settings.macro_dir);
-            macros::set_options(self.settings.macro_loop, self.settings.macro_speed);
             ui.horizontal(|ui| {
-                let recording = macros::is_recording();
                 if ui
-                    .button(if recording { "■ Стоп записи (F6)" } else { "● Запись (F6)" })
+                    .button("Сбросить настройки")
+                    .on_hover_text("Путь к модели и профили отдачи сохраняются")
                     .clicked()
                 {
-                    macros::toggle_record();
+                    let model = self.settings.model_path.clone();
+                    let profiles = self.settings.recoil_profiles.clone();
+                    self.settings = shared::Settings::default();
+                    self.settings.model_path = model;
+                    self.settings.recoil_profiles = profiles;
+                    self.shared.active_profile.store(0, Ordering::Relaxed);
                 }
-                if ui.button("▶ Повтор последнего").clicked() {
-                    macros::play_last();
-                }
-                if ui.button("■ Стоп (F8)").clicked() {
-                    macros::stop_play();
+                if ui.button("Открыть папку конфигов").clicked() {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(config_dir())
+                        .spawn();
                 }
             });
-            if macros::is_recording() {
-                ui.label(format!("записано событий: {}", macros::event_count()));
-            }
-            ui.checkbox(&mut self.settings.macro_loop, "Повторять по кругу");
-            ui.add(
-                egui::Slider::new(&mut self.settings.macro_speed, 0.25..=2.0).text("Скорость"),
-            );
-            ui.label(
-                egui::RichText::new(macros::status())
-                    .small()
-                    .color(egui::Color32::GRAY),
-            );
-            ui.label(
-                egui::RichText::new("Записываются клавиши, кнопки мыши и движение мыши. Файлы .txt в папке макросов.")
-                    .small()
-                    .color(egui::Color32::GRAY),
-            );
 
             ui.separator();
             ui.label(
-                egui::RichText::new("ЛКМ - выстрел и наведение · F2 - выход · F3 - пауза · F4/F5 - сбор данных")
+                egui::RichText::new("F2 - выход · F3 - пауза · F4/F5 - сбор данных · F6/F8 - макросы · F9 - профиль отдачи")
                     .small()
                     .color(egui::Color32::GRAY),
             );
             ui.add_space(8.0);
         });
+    }
+
+    fn section_macros(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Макросы (запись и повтор)")
+            .default_open(false)
+            .show(ui, |ui| {
+                macros::set_dir(&self.settings.macro_dir);
+                macros::set_options(self.settings.macro_loop, self.settings.macro_speed);
+                ui.horizontal(|ui| {
+                    let recording = macros::is_recording();
+                    if ui
+                        .button(if recording { "■ Стоп записи (F6)" } else { "● Запись (F6)" })
+                        .clicked()
+                    {
+                        macros::toggle_record();
+                    }
+                    if ui.button("▶ Повтор последнего").clicked() {
+                        macros::play_last();
+                    }
+                    if ui.button("■ Стоп (F8)").clicked() {
+                        macros::stop_play();
+                    }
+                });
+                if macros::is_recording() {
+                    ui.label(format!("записано событий: {}", macros::event_count()));
+                }
+                ui.checkbox(&mut self.settings.macro_loop, "Повторять по кругу");
+                ui.add(egui::Slider::new(&mut self.settings.macro_speed, 0.25..=2.0).text("Скорость"));
+                ui.label(
+                    egui::RichText::new(macros::status())
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Записываются клавиши, кнопки мыши и движение мыши. Файлы .txt в папке макросов.",
+                    )
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
+            });
     }
 
     /// Recent aim error over time: the fastest way to see whether the loop

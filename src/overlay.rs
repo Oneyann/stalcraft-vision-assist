@@ -87,6 +87,7 @@ fn run(shared: Arc<Shared>) {
         };
 
         let mut rect: Option<(i32, i32, i32, i32)> = None;
+        let mut placed: Option<(i32, i32, i32, i32)> = None;
         let mut rect_checked = Instant::now() - Duration::from_secs(10);
         let mut visible = false;
         let mut last_published: Option<Instant> = None;
@@ -119,7 +120,15 @@ fn run(shared: Arc<Shared>) {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             };
-            if !canvas.is_size(width as usize, height as usize) {
+            // Move as well as resize: switching to a monitor with the same
+            // resolution still changes the origin.
+            if placed != Some((x, y, width, height)) {
+                if !canvas.is_size(width as usize, height as usize) {
+                    if !canvas.resize(width as usize, height as usize) {
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                }
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -129,10 +138,7 @@ fn run(shared: Arc<Shared>) {
                     height,
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
-                if !canvas.resize(width as usize, height as usize) {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
+                placed = Some((x, y, width, height));
             }
             if !visible {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
