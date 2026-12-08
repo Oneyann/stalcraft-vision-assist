@@ -1,0 +1,2 @@
+# Keep the training helper out of the language statistics.
+retrain.py linguist-detectable=false
