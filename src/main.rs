@@ -3,6 +3,7 @@
 mod aim;
 mod capture;
 mod detector;
+mod macros;
 mod overlay;
 mod shared;
 
@@ -48,6 +49,7 @@ impl App {
         detector::spawn(shared.clone(), latest.clone());
         aim::spawn(shared.clone());
         overlay::spawn(shared.clone());
+        macros::spawn();
 
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
@@ -178,6 +180,12 @@ impl App {
                     self.shared.model_reload.fetch_add(1, Ordering::Relaxed);
                 }
             });
+            if ui
+                .checkbox(&mut self.settings.use_gpu, "GPU (DirectML), при ошибке - CPU")
+                .changed()
+            {
+                self.shared.model_reload.fetch_add(1, Ordering::Relaxed);
+            }
 
             let status = self.shared.model.lock().unwrap().clone();
             match status {
@@ -190,7 +198,7 @@ impl App {
                 ModelStatus::Loaded(info) => {
                     ui.colored_label(
                         egui::Color32::from_rgb(90, 220, 120),
-                        format!("Загружена: {}", short_path(&info.path)),
+                        format!("Загружена: {} [{}]", short_path(&info.path), info.device),
                     );
                     ui.label(format!("Вход: {:?}", info.input));
                     for (name, shape) in &info.outputs {
@@ -340,6 +348,72 @@ impl App {
                         .text("Упреждение, мс"),
                 );
             }
+
+            ui.separator();
+            ui.heading("Калибровка чувствительности");
+            // Handoff from the aim thread: it measures, we store it here.
+            if let Some(measured) = self.shared.stats.lock().unwrap().calibrated_sens.take() {
+                self.settings.sens_px_per_count = measured;
+            }
+            ui.horizontal(|ui| {
+                let busy = self.shared.calibrating.load(Ordering::Relaxed);
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Калибровать"))
+                    .on_hover_text("Сначала «Старт», затем наведись на игрока в игре")
+                    .clicked()
+                {
+                    self.shared.calibrating.store(true, Ordering::Relaxed);
+                }
+                ui.label(if self.settings.sens_px_per_count > 0.0 {
+                    format!("{:.3} px/счётчик", self.settings.sens_px_per_count)
+                } else {
+                    "не измерено".to_string()
+                });
+            });
+            ui.label(
+                egui::RichText::new(
+                    "Программа сама отправит пробные движения и измерит отклик игры. 0 = старый режим.",
+                )
+                .small()
+                .color(egui::Color32::GRAY),
+            );
+
+            ui.separator();
+            ui.heading("Макросы (запись и повтор)");
+            macros::set_dir(&self.settings.macro_dir);
+            macros::set_options(self.settings.macro_loop, self.settings.macro_speed);
+            ui.horizontal(|ui| {
+                let recording = macros::is_recording();
+                if ui
+                    .button(if recording { "■ Стоп записи (F6)" } else { "● Запись (F6)" })
+                    .clicked()
+                {
+                    macros::toggle_record();
+                }
+                if ui.button("▶ Повтор последнего").clicked() {
+                    macros::play_last();
+                }
+                if ui.button("■ Стоп (F8)").clicked() {
+                    macros::stop_play();
+                }
+            });
+            if macros::is_recording() {
+                ui.label(format!("записано событий: {}", macros::event_count()));
+            }
+            ui.checkbox(&mut self.settings.macro_loop, "Повторять по кругу");
+            ui.add(
+                egui::Slider::new(&mut self.settings.macro_speed, 0.25..=2.0).text("Скорость"),
+            );
+            ui.label(
+                egui::RichText::new(macros::status())
+                    .small()
+                    .color(egui::Color32::GRAY),
+            );
+            ui.label(
+                egui::RichText::new("Записываются клавиши, кнопки мыши и движение мыши. Файлы .txt в папке макросов.")
+                    .small()
+                    .color(egui::Color32::GRAY),
+            );
 
             ui.separator();
             ui.label(

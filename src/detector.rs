@@ -12,6 +12,7 @@ struct LoadedModel {
     input_shape: Vec<i64>,
     output_names: Vec<String>,
     output_shapes: Vec<(String, Vec<i64>)>,
+    device: String,
 }
 
 pub fn spawn(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
@@ -49,7 +50,7 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
                 *shared.model.lock().unwrap() = ModelStatus::Empty;
             } else {
                 *shared.model.lock().unwrap() = ModelStatus::Loading(loaded_path.clone());
-                match load_model(&env, &loaded_path) {
+                match load_model(&env, &loaded_path, settings.use_gpu) {
                     Ok(m) => {
                         let info = ModelInfo {
                             path: loaded_path.clone(),
@@ -61,6 +62,7 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
                                     (name.clone(), shape.iter().map(|&d| if d < 0 { 0 } else { d as usize }).collect())
                                 })
                                 .collect(),
+                            device: m.device.clone(),
                         };
                         *shared.model.lock().unwrap() = ModelStatus::Loaded(info);
                         last_error.clear();
@@ -163,11 +165,43 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
     }
 }
 
-fn load_model(env: &ort::environment::Environment, path: &str) -> Result<LoadedModel, String> {
-    let session = Session::builder(env)
-        .map_err(|e| format!("ONNX session builder: {e}"))?
+fn create_session(
+    env: &ort::environment::Environment,
+    path: &str,
+    gpu: bool,
+) -> Result<Session, String> {
+    let mut builder = Session::builder(env).map_err(|e| format!("ONNX session builder: {e}"))?;
+    if gpu {
+        builder = builder
+            .with_execution_providers([ort::ep::DirectML::default().build()])
+            .map_err(|e| format!("DirectML: {e}"))?;
+    }
+    builder
         .commit_from_file(path)
-        .map_err(|e| format!("Не удалось загрузить модель: {e}"))?;
+        .map_err(|e| format!("Не удалось загрузить модель: {e}"))
+}
+
+fn load_model(
+    env: &ort::environment::Environment,
+    path: &str,
+    use_gpu: bool,
+) -> Result<LoadedModel, String> {
+    // GPU is preferred, but a broken driver or a missing DLL must not leave
+    // the program without a model: fall back to CPU and say so.
+    let (session, device) = if use_gpu {
+        match create_session(env, path, true) {
+            Ok(session) => (session, "GPU (DirectML)".to_string()),
+            Err(err) => {
+                eprintln!("[detector] {err}; откат на CPU");
+                (
+                    create_session(env, path, false)?,
+                    "CPU (DirectML недоступен)".to_string(),
+                )
+            }
+        }
+    } else {
+        (create_session(env, path, false)?, "CPU".to_string())
+    };
 
     let input_name = session
         .inputs()
@@ -198,6 +232,7 @@ fn load_model(env: &ort::environment::Environment, path: &str) -> Result<LoadedM
         input_shape,
         output_names,
         output_shapes,
+        device,
     })
 }
 

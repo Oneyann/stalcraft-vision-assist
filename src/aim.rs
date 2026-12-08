@@ -79,6 +79,7 @@ fn run(shared: Arc<Shared>) {
     }
     let mut last_logged: Option<Instant> = None;
     let trace_start = Instant::now();
+    let mut calib: Option<Calib> = None;
 
     while !shared.is_exiting() {
         let f2 = key_down(VK_F2);
@@ -122,6 +123,42 @@ fn run(shared: Arc<Shared>) {
         } else {
             None
         };
+        // Sensitivity calibration: send a known burst of counts, measure how
+        // far the target box moved, and store px per count in the settings.
+        // This is the one number the aim loop can never guess reliably.
+        if shared.calibrating.load(Ordering::Relaxed) {
+            let c = calib.get_or_insert_with(Calib::new);
+            if running && !paused && !ours {
+                if let Some((x, y, _, published)) = candidate {
+                    c.on_detection(x, y, published);
+                }
+            }
+            if c.is_done() {
+                let sens = c.finish();
+                shared.set_stats(|s| s.calibrated_sens = sens.map(|v| v as f32));
+                set_aim_status(
+                    &shared,
+                    match sens {
+                        Some(v) => {
+                            if v >= 0.05 {
+                                "калибровка: чувствительность измерена"
+                            } else {
+                                "калибровка: подозрительно мало"
+                            }
+                        }
+                        None => "калибровка не удалась (нет цели)",
+                    },
+                );
+                shared.calibrating.store(false, Ordering::Relaxed);
+                calib = None;
+                state.lose_target();
+            } else {
+                set_aim_status(&shared, "калибровка… (наведи на игрока)");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+
         // Counts accumulated for the previous detection before the fresh
         // detection resets the budget: this is what the game actually saw.
         let sent_before = state.sent;
@@ -234,8 +271,17 @@ fn run(shared: Arc<Shared>) {
                             // and that is exactly what circles the crosshair
                             // around the target.
                             let gain = settings.aim_speed.clamp(0.05, 1.0) as f64;
-                            let rx = ex * gain - state.sent.0;
-                            let ry = ey * gain - state.sent.1;
+                            let sens = settings.sens_px_per_count as f64;
+                            // With a measured sensitivity the pixel error
+                            // becomes real mouse counts; without it the old
+                            // pixel heuristic is used.
+                            let (fx, fy) = if sens > 0.005 {
+                                (ex / sens, ey / sens)
+                            } else {
+                                (ex, ey)
+                            };
+                            let rx = fx * gain - state.sent.0;
+                            let ry = fy * gain - state.sent.1;
                             if rx * rx + ry * ry >= 1.0 {
                                 let (mut mx, mut my) = if settings.wind_enabled {
                                     wind.step(
@@ -458,6 +504,69 @@ impl AimState {
         self.sent = (0.0, 0.0);
         self.track = None;
         self.last_published = None;
+    }
+}
+
+/// Measures the game's mouse sensitivity: each detection sends a fixed burst
+/// of counts, and the next detection's raw box shift gives px per count.
+/// Bursts alternate direction so the target stays inside the FOV.
+struct Calib {
+    started: Instant,
+    last: Option<(Instant, f32, f32)>, // published, raw x, raw y
+    sent_x: f64,
+    direction: f64,
+    samples: Vec<f64>,
+}
+
+impl Calib {
+    const BURST: f64 = 20.0;
+
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last: None,
+            sent_x: 0.0,
+            direction: 1.0,
+            samples: Vec::new(),
+        }
+    }
+
+    fn on_detection(&mut self, x: f32, y: f32, published: Instant) {
+        if self.last.map(|l| l.0) == Some(published) {
+            return;
+        }
+        if let Some((_, px, _)) = self.last {
+            if self.sent_x.abs() >= Self::BURST * 0.5 {
+                // The camera moved with the sent counts, so the target moved
+                // the opposite way on screen.
+                let measured = -(x as f64 - px as f64) / self.sent_x;
+                if measured.is_finite() && measured > 0.01 && measured < 20.0 {
+                    self.samples.push(measured);
+                }
+            }
+        }
+        self.last = Some((published, x, y));
+        self.sent_x = 0.0;
+        self.direction = -self.direction;
+        let counts = Self::BURST * self.direction;
+        if send_move(counts as i32, 0) {
+            self.sent_x = counts;
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.samples.len() >= 6
+            || (self.samples.len() >= 3 && self.started.elapsed() > Duration::from_secs(8))
+            || self.started.elapsed() > Duration::from_secs(30)
+    }
+
+    fn finish(&self) -> Option<f64> {
+        if self.samples.len() < 3 {
+            return None;
+        }
+        let mut sorted = self.samples.clone();
+        sorted.sort_by(f64::total_cmp);
+        Some(sorted[sorted.len() / 2])
     }
 }
 

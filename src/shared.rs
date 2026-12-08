@@ -63,6 +63,7 @@ pub struct DetectionSet {
 pub struct Settings {
     // Model / capture
     pub model_path: String,
+    pub use_gpu: bool, // DirectML execution provider
     pub monitor_index: usize,
     pub detection_size: u32, // used only when the model input is dynamic
     pub capture_fps: u32,
@@ -97,6 +98,7 @@ pub struct Settings {
 
     // Movement
     pub aim_speed: f32,         // fraction of the pixel error corrected per frame
+    pub sens_px_per_count: f32, // measured: screen px per mouse count (0 = unknown)
     pub deadzone_px: f32,       // stop correcting inside this radius
     pub max_step: f32,          // total counts allowed per detection frame
     pub step_per_tick: f32,     // counts per 1 ms tick: spreads the budget
@@ -104,12 +106,19 @@ pub struct Settings {
     pub wind_g: f64,
     pub wind_w: f64,
     pub wind_m: f64,
-    pub wind_d: f64,}
+    pub wind_d: f64,
+
+    // Macros
+    pub macro_dir: String,
+    pub macro_loop: bool,
+    pub macro_speed: f32,
+}
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             model_path: String::new(),
+            use_gpu: true,
             monitor_index: 0,
             detection_size: 480,
             capture_fps: 60,
@@ -138,6 +147,7 @@ impl Default for Settings {
             fov_percent: 35.0,
             aim_in_active_window: false,
             aim_speed: 0.2,
+            sens_px_per_count: 0.0,
             deadzone_px: 16.0,
             max_step: 30.0,
             step_per_tick: 1.0,
@@ -146,6 +156,11 @@ impl Default for Settings {
             wind_w: 0.0,
             wind_m: 4.0,
             wind_d: 12.0,
+            macro_dir: std::env::var("USERPROFILE")
+                .map(|p| format!("{p}\\Desktop\\sva_macros"))
+                .unwrap_or_else(|_| "sva_macros".to_string()),
+            macro_loop: false,
+            macro_speed: 1.0,
         }
     }
 }
@@ -167,6 +182,7 @@ pub struct Stats {
     pub aim_sent: (f32, f32),
     pub aim_age_ms: f32,
     pub firing: bool,
+    pub calibrated_sens: Option<f32>, // one-shot handoff from the aim thread
 }
 
 #[derive(Clone)]
@@ -174,6 +190,7 @@ pub struct ModelInfo {
     pub path: String,
     pub input: Vec<usize>,
     pub outputs: Vec<(String, Vec<usize>)>,
+    pub device: String, // where the session actually runs
 }
 
 #[derive(Clone)]
@@ -231,6 +248,7 @@ pub struct Shared {
     pub exit: AtomicBool,
     pub collect_snapshot: AtomicBool, // F4: save the current frame manually
     pub collect_negative: AtomicBool, // F5: save the frame with empty labels
+    pub calibrating: AtomicBool, // UI asks, aim thread measures and clears
 }
 
 impl Shared {
@@ -247,6 +265,7 @@ impl Shared {
             exit: AtomicBool::new(false),
             collect_snapshot: AtomicBool::new(false),
             collect_negative: AtomicBool::new(false),
+            calibrating: AtomicBool::new(false),
         })
     }
 
