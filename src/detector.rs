@@ -505,6 +505,9 @@ fn filter_detections(detections: &mut Vec<Detection>, settings: &crate::shared::
         if d.class != settings.head_class && d.class != settings.body_class {
             return false;
         }
+        // A head is much smaller than a body, especially at range.
+        let is_head = d.class == settings.head_class && d.class != settings.body_class;
+        let min_h = if is_head { min_h * 0.4 } else { min_h };
         if d.h < min_h || (max_h > min_h && d.h > max_h) {
             return false;
         }
@@ -547,8 +550,14 @@ fn temporal_filter(
         let entry = noise.entry(d.class).or_insert(0.0);
         *entry += 0.1 * ((if persistent { 0.0 } else { 1.0 }) - *entry);
         let level = (*entry).clamp(0.0, 1.0);
+        // The preferred class (usually the head) is small and flickers by
+        // nature: making it harder to acquire than the body means aim always
+        // falls back to the body box.
+        let priority = settings.prefer_head && d.class == settings.head_class;
         let threshold = if persistent {
             settings.confidence + 0.1 * level
+        } else if priority {
+            settings.confidence
         } else {
             settings.confidence + settings.temporal_new_conf_boost + 0.2 * level
         };
