@@ -173,8 +173,11 @@ fn run(shared: Arc<Shared>) {
                 let buffer = canvas.buffer();
                 buffer.fill(0);
 
+                // Detections live in captured-frame space; the overlay covers
+                // the whole monitor, so shift by the capture origin.
+                let offset = (stats.frame_origin.0 - x, stats.frame_origin.1 - y);
                 if let Some(set) = &detections {
-                    if set.published.elapsed() < Duration::from_millis(250) {
+                    if set.published.elapsed() < Duration::from_millis(350) {
                         for det in &set.items {
                             let color = if det.class == settings.head_class {
                                 HEAD_COLOR
@@ -183,7 +186,7 @@ fn run(shared: Arc<Shared>) {
                             } else {
                                 OTHER_COLOR
                             };
-                            draw_detection(buffer, w, h, stats.frame_size, det, color);
+                            draw_detection(buffer, w, h, det, offset, color);
                         }
                     }
                 }
@@ -191,9 +194,13 @@ fn run(shared: Arc<Shared>) {
                 draw_fov(buffer, w, h, settings.fov_percent, acx as f32, acy as f32);
                 if let Some((tx, ty)) = stats.target {
                     if stats.frame_size.0 > 0 && stats.frame_size.1 > 0 {
-                        let sx = w as f32 / stats.frame_size.0 as f32;
-                        let sy = h as f32 / stats.frame_size.1 as f32;
-                        draw_target(buffer, w, h, tx * sx, ty * sy);
+                        draw_target(
+                            buffer,
+                            w,
+                            h,
+                            tx + offset.0 as f32,
+                            ty + offset.1 as f32,
+                        );
                     }
                 }
 
@@ -245,19 +252,16 @@ fn draw_detection(
     buffer: &mut [u8],
     width: usize,
     height: usize,
-    frame: (u32, u32),
     det: &Detection,
+    offset: (i32, i32),
     color: (u8, u8, u8),
 ) {
-    if frame.0 == 0 || frame.1 == 0 {
-        return;
-    }
-    let sx = width as f32 / frame.0 as f32;
-    let sy = height as f32 / frame.1 as f32;
-    let x1 = (det.x * sx) as i32;
-    let y1 = (det.y * sy) as i32;
-    let x2 = ((det.x + det.w) * sx) as i32;
-    let y2 = ((det.y + det.h) * sy) as i32;
+    // Capture and screen are both physical pixels, so this is 1:1 plus the
+    // capture origin.
+    let x1 = det.x as i32 + offset.0;
+    let y1 = det.y as i32 + offset.1;
+    let x2 = (det.x + det.w) as i32 + offset.0;
+    let y2 = (det.y + det.h) as i32 + offset.1;
     for offset in 0..2 {
         draw_line(buffer, width, height, x1, y1 + offset, x2, y1 + offset, color);
         draw_line(buffer, width, height, x1, y2 - offset, x2, y2 - offset, color);

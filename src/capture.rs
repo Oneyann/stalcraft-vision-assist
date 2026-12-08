@@ -50,7 +50,23 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
         }
         last_capture = Instant::now();
 
-        match monitors[index].capture_image() {
+        let (mx, my) = (
+            monitors[index].x().unwrap_or(0),
+            monitors[index].y().unwrap_or(0),
+        );
+        let (mw, mh) = (
+            monitors[index].width().unwrap_or(0),
+            monitors[index].height().unwrap_or(0),
+        );
+        // Capturing only the game window is much cheaper than the whole
+        // monitor and keeps the pipeline fresh.
+        let (rx, ry, rw, rh) = capture_region(&settings, mx, my, mw, mh);
+        let captured = if (rx, ry, rw, rh) == (0, 0, mw, mh) {
+            monitors[index].capture_image()
+        } else {
+            monitors[index].capture_region(rx, ry, rw, rh)
+        };
+        match captured {
             Ok(image) => {
                 let (width, height) = image.dimensions();
                 let rgba = image.into_raw();
@@ -58,14 +74,10 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
                 frames += 1;
                 if fps_window.elapsed() >= Duration::from_secs(1) {
                     let fps = frames as f32 / fps_window.elapsed().as_secs_f32();
-                    let (mx, my) = (
-                        monitors[index].x().unwrap_or(0),
-                        monitors[index].y().unwrap_or(0),
-                    );
                     shared.set_stats(|s| {
                         s.capture_fps = fps;
                         s.frame_size = (width, height);
-                        s.frame_origin = (mx, my);
+                        s.frame_origin = (mx + rx as i32, my + ry as i32);
                         s.capture_error.clear();
                     });
                     frames = 0;
@@ -89,6 +101,32 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
             }
         }
     }
+}
+
+/// Monitor-relative capture region: the game window's client area when one
+/// is selected, otherwise the whole monitor.
+fn capture_region(
+    settings: &crate::shared::Settings,
+    monitor_x: i32,
+    monitor_y: i32,
+    monitor_w: u32,
+    monitor_h: u32,
+) -> (u32, u32, u32, u32) {
+    let full = (0, 0, monitor_w, monitor_h);
+    if settings.game_window.is_empty() || monitor_w == 0 || monitor_h == 0 {
+        return full;
+    }
+    let Some((wx, wy, ww, wh)) = crate::game_window::client_rect(&settings.game_window) else {
+        return full;
+    };
+    let left = (wx - monitor_x).max(0) as u32;
+    let top = (wy - monitor_y).max(0) as u32;
+    let right = ((wx + ww as i32) - monitor_x).clamp(0, monitor_w as i32) as u32;
+    let bottom = ((wy + wh as i32) - monitor_y).clamp(0, monitor_h as i32) as u32;
+    if right <= left + 16 || bottom <= top + 16 {
+        return full;
+    }
+    (left, top, right - left, bottom - top)
 }
 
 /// Nearest-neighbour downscale, only for the interface preview.

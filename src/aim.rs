@@ -411,7 +411,7 @@ fn pick_target(
 ) -> Option<(f32, f32, usize, Instant)> {
     let detections = shared.detections.lock().unwrap();
     let set = detections.as_ref()?;
-    if set.published.elapsed() > Duration::from_millis(250) {
+    if set.published.elapsed() > TRACK_HOLD {
         return None;
     }
 
@@ -519,16 +519,20 @@ impl Track {
         self.vy += 0.15 * (vy - self.vy);
         self.raw_x = x as f64;
         self.raw_y = y as f64;
-        // Lighter smoothing than before: a 0.5 factor added almost a whole
-        // detection interval of lag on a strafing target.
-        self.x += 0.65 * (x as f64 - self.x);
-        self.y += 0.65 * (y as f64 - self.y);
+        // Adaptive smoothing: small corrections are detector jitter and are
+        // smoothed hard, a real jump (fast strafe, re-acquired box) is
+        // followed quickly. This is smoother without adding lag.
+        let jump = (x as f64 - self.x).hypot(y as f64 - self.y);
+        let alpha = (0.35 + jump / 80.0).clamp(0.35, 0.9);
+        self.x += alpha * (x as f64 - self.x);
+        self.y += alpha * (y as f64 - self.y);
         self.last_seen = now;
     }
 }
 
-/// How long a track survives without a matching detection.
-const TRACK_HOLD: Duration = Duration::from_millis(250);
+/// How long a track survives without a matching detection. Longer hold means
+/// the aim coasts through detector dropouts instead of snapping away.
+const TRACK_HOLD: Duration = Duration::from_millis(350);
 
 /// Aiming state: the current track and the counts already sent towards it.
 struct AimState {
@@ -716,7 +720,7 @@ fn target_miss_reason(shared: &Shared) -> &'static str {
     let detections = shared.detections.lock().unwrap();
     match detections.as_ref() {
         None => "нет детекций",
-        Some(set) if set.published.elapsed() > Duration::from_millis(250) => "детекции устарели",
+        Some(set) if set.published.elapsed() > TRACK_HOLD => "детекции устарели",
         Some(_) => "нет цели в FOV",
     }
 }

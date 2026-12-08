@@ -9,6 +9,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 
 /// (window title substring, when, client centre) of the last lookup.
 static CACHE: Mutex<Option<(String, Instant, Option<(i32, i32)>)>> = Mutex::new(None);
+/// Same caching for the client rectangle used by the capture thread.
+static RECT_CACHE: Mutex<Option<(String, Instant, Option<(i32, i32, u32, u32)>)>> =
+    Mutex::new(None);
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClientRect, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
@@ -80,7 +83,7 @@ pub fn client_center(needle: &str) -> Option<(i32, i32)> {
     value
 }
 
-fn find_client_center(needle: &str) -> Option<(i32, i32)> {
+fn find_window(needle: &str) -> Option<HWND> {
     let mut search = Search {
         needle,
         found: None,
@@ -89,7 +92,11 @@ fn find_client_center(needle: &str) -> Option<(i32, i32)> {
     unsafe {
         let _ = EnumWindows(Some(find_proc), LPARAM(ptr));
     }
-    let hwnd = search.found?;
+    search.found
+}
+
+fn find_client_center(needle: &str) -> Option<(i32, i32)> {
+    let hwnd = find_window(needle)?;
     let mut rect = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut rect).ok()?;
@@ -105,6 +112,47 @@ fn find_client_center(needle: &str) -> Option<(i32, i32)> {
         }
     }
     Some((point.x, point.y))
+}
+
+/// Client rectangle in screen coordinates (cached like the centre).
+pub fn client_rect(needle: &str) -> Option<(i32, i32, u32, u32)> {
+    if needle.trim().is_empty() {
+        return None;
+    }
+    {
+        let cache = RECT_CACHE.lock().unwrap();
+        if let Some((key, at, value)) = cache.as_ref() {
+            if key == needle && at.elapsed() < Duration::from_millis(500) {
+                return *value;
+            }
+        }
+    }
+    let value = find_client_rect(needle);
+    *RECT_CACHE.lock().unwrap() = Some((needle.to_string(), Instant::now(), value));
+    value
+}
+
+fn find_client_rect(needle: &str) -> Option<(i32, i32, u32, u32)> {
+    let hwnd = find_window(needle)?;
+    let mut rect = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut rect).ok()?;
+    }
+    let mut top_left = POINT {
+        x: rect.left,
+        y: rect.top,
+    };
+    unsafe {
+        if !ClientToScreen(hwnd, &mut top_left).as_bool() {
+            return None;
+        }
+    }
+    let width = (rect.right - rect.left).max(0) as u32;
+    let height = (rect.bottom - rect.top).max(0) as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((top_left.x, top_left.y, width, height))
 }
 
 unsafe extern "system" fn find_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
