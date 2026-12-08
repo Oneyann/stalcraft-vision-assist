@@ -36,6 +36,7 @@ struct App {
     monitor_error: String,
     windows: Vec<String>,
     recoil_note: String,
+    last_config: String,
 }
 
 struct MonitorEntry {
@@ -64,12 +65,17 @@ impl App {
             monitor_error: String::new(),
             windows: Vec::new(),
             recoil_note: String::new(),
+            last_config: String::new(),
         };
         app.refresh_monitors();
         app.windows = game_window::list_windows();
         if let Some(list) = load_recoil_profiles() {
             app.settings.recoil_profiles = list;
         }
+        if let Ok(text) = std::fs::read_to_string(config_path()) {
+            app.settings.apply_text(&text);
+        }
+        app.last_config = app.settings.to_text();
         app
     }
 
@@ -358,6 +364,24 @@ impl App {
             ui.checkbox(&mut self.settings.prefer_head, "Приоритет головы");
             ui.add(egui::Slider::new(&mut self.settings.body_y_offset, -0.5..=0.5).text("Смещение точки по телу"));
             ui.add(egui::Slider::new(&mut self.settings.fov_percent, 5.0..=100.0).text("FOV, % экрана"));
+            ui.horizontal(|ui| {
+                ui.label("Кнопка наведения:");
+                egui::ComboBox::from_id_salt("trigger")
+                    .selected_text(match self.settings.trigger_button {
+                        1 => "ПКМ",
+                        2 => "Боковая мышь",
+                        3 => "Alt",
+                        4 => "Всегда",
+                        _ => "ЛКМ",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.settings.trigger_button, 0, "ЛКМ");
+                        ui.selectable_value(&mut self.settings.trigger_button, 1, "ПКМ");
+                        ui.selectable_value(&mut self.settings.trigger_button, 2, "Боковая мышь");
+                        ui.selectable_value(&mut self.settings.trigger_button, 3, "Alt");
+                        ui.selectable_value(&mut self.settings.trigger_button, 4, "Всегда");
+                    });
+            });
             ui.checkbox(&mut self.settings.aim_in_active_window, "Наводить при активном окне программы (тест)");
 
             ui.separator();
@@ -406,7 +430,8 @@ impl App {
             // Measurement result from the detector: convert px/s into counts
             // with the calibrated sensitivity and store it in this profile.
             if let Some(px) = self.shared.stats.lock().unwrap().recoil_measured_px.take() {
-                let sens = self.settings.sens_px_per_count;
+                // Recoil is vertical, so it uses the vertical sensitivity.
+                let sens = self.settings.sens_y_px_per_count;
                 if sens > 0.005 {
                     let counts = (px / sens).clamp(0.0, 300.0);
                     if let Some(profile) = self.settings.recoil_profiles.get_mut(selected) {
@@ -517,8 +542,9 @@ impl App {
             ui.separator();
             ui.heading("Калибровка чувствительности");
             // Handoff from the aim thread: it measures, we store it here.
-            if let Some(measured) = self.shared.stats.lock().unwrap().calibrated_sens.take() {
-                self.settings.sens_px_per_count = measured;
+            if let Some((mx, my)) = self.shared.stats.lock().unwrap().calibrated_sens.take() {
+                self.settings.sens_x_px_per_count = mx;
+                self.settings.sens_y_px_per_count = my;
             }
             ui.horizontal(|ui| {
                 let busy = self.shared.calibrating.load(Ordering::Relaxed);
@@ -529,11 +555,18 @@ impl App {
                 {
                     self.shared.calibrating.store(true, Ordering::Relaxed);
                 }
-                ui.label(if self.settings.sens_px_per_count > 0.0 {
-                    format!("{:.3} px/счётчик", self.settings.sens_px_per_count)
-                } else {
-                    "не измерено".to_string()
-                });
+                ui.label(
+                    if self.settings.sens_x_px_per_count > 0.0
+                        || self.settings.sens_y_px_per_count > 0.0
+                    {
+                        format!(
+                            "X {:.3} · Y {:.3} px/счётчик",
+                            self.settings.sens_x_px_per_count, self.settings.sens_y_px_per_count
+                        )
+                    } else {
+                        "не измерено".to_string()
+                    },
+                );
             });
             ui.label(
                 egui::RichText::new(
@@ -588,6 +621,64 @@ impl App {
             );
             ui.add_space(8.0);
         });
+    }
+
+    /// Recent aim error over time: the fastest way to see whether the loop
+    /// settles or oscillates.
+    fn error_graph(&mut self, ui: &mut egui::Ui) {
+        let stats = self.shared.stats.lock().unwrap().clone();
+        let height = 90.0;
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), height),
+            egui::Sense::hover(),
+        );
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(18, 18, 22));
+        let center_y = rect.center().y;
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), center_y),
+                egui::pos2(rect.right(), center_y),
+            ],
+            egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
+        );
+        if stats.error_history.len() < 2 {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "график ошибки появится при наведении",
+                egui::FontId::proportional(12.0),
+                egui::Color32::GRAY,
+            );
+            return;
+        }
+        let mut max = 10.0f32;
+        for (x, y) in &stats.error_history {
+            max = max.max(x.abs()).max(y.abs());
+        }
+        let count = stats.error_history.len();
+        let plot = |pick: fn(&(f32, f32)) -> f32, color: egui::Color32| {
+            let points: Vec<egui::Pos2> = stats
+                .error_history
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    let x = rect.left() + rect.width() * index as f32 / (count - 1) as f32;
+                    let y = center_y - pick(value) / max * (rect.height() / 2.0 - 4.0);
+                    egui::pos2(x, y)
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, egui::Stroke::new(1.2, color)));
+        };
+        plot(|e| e.0, egui::Color32::from_rgb(255, 110, 110));
+        plot(|e| e.1, egui::Color32::from_rgb(110, 170, 255));
+        painter.text(
+            rect.left_top() + egui::vec2(6.0, 4.0),
+            egui::Align2::LEFT_TOP,
+            format!("±{max:.0} px   X красный · Y синий"),
+            egui::FontId::monospace(11.0),
+            egui::Color32::GRAY,
+        );
     }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
@@ -739,6 +830,15 @@ impl eframe::App for App {
 
         // Publish the interface's working copy to the worker threads.
         *self.shared.settings.write().unwrap() = self.settings.clone();
+        // Persist whenever something actually changed.
+        let config = self.settings.to_text();
+        if config != self.last_config {
+            if let Some(parent) = config_path().parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(config_path(), &config);
+            self.last_config = config;
+        }
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
@@ -749,6 +849,7 @@ impl eframe::App for App {
             .resizable(true)
             .default_size(360.0)
             .show(ui, |ui| self.side_panel(ui));
+        egui::Panel::bottom("aim_graph").show(ui, |ui| self.error_graph(ui));
         egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
 
         let running = self.shared.running.load(Ordering::Relaxed);
@@ -763,13 +864,17 @@ impl Drop for App {
 }
 
 fn profiles_path() -> std::path::PathBuf {
+    config_dir().join("recoil_profiles.txt")
+}
+
+fn config_path() -> std::path::PathBuf {
+    config_dir().join("config.txt")
+}
+
+fn config_dir() -> std::path::PathBuf {
     std::env::var("APPDATA")
-        .map(|p| {
-            std::path::PathBuf::from(p)
-                .join("stalzone_vision_assist")
-                .join("recoil_profiles.txt")
-        })
-        .unwrap_or_else(|_| std::path::PathBuf::from("recoil_profiles.txt"))
+        .map(|p| std::path::PathBuf::from(p).join("stalzone_vision_assist"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
 }
 
 fn load_recoil_profiles() -> Option<Vec<shared::RecoilProfile>> {

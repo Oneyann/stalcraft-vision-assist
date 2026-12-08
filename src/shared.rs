@@ -115,11 +115,15 @@ pub struct Settings {
     pub body_y_offset: f32, // fraction of the box height
     pub fov_percent: f32,    // circle radius as % of the smaller screen half-size
     pub aim_in_active_window: bool, // test mode: aim while our own window is focused
+    pub trigger_button: u8, // 0 LMB, 1 RMB, 2 side, 3 Alt, 4 always
     pub game_window: String, // window title substring; empty = monitor centre
 
     // Movement
     pub aim_speed: f32,         // fraction of the pixel error corrected per frame
-    pub sens_px_per_count: f32, // measured: screen px per mouse count (0 = unknown)
+    // Measured screen px per mouse count, per axis (0 = unknown). Games
+    // often scale vertical sensitivity differently from horizontal.
+    pub sens_x_px_per_count: f32,
+    pub sens_y_px_per_count: f32,
     pub deadzone_px: f32,       // stop correcting inside this radius
     pub max_step: f32,          // total counts allowed per detection frame
     pub step_per_tick: f32,     // counts per 1 ms tick: spreads the budget
@@ -172,9 +176,11 @@ impl Default for Settings {
             body_y_offset: 0.0,
             fov_percent: 35.0,
             aim_in_active_window: false,
+            trigger_button: 0,
             game_window: String::new(),
             aim_speed: 0.2,
-            sens_px_per_count: 0.0,
+            sens_x_px_per_count: 0.0,
+            sens_y_px_per_count: 0.0,
             deadzone_px: 16.0,
             max_step: 30.0,
             step_per_tick: 1.0,
@@ -190,6 +196,139 @@ impl Default for Settings {
                 .unwrap_or_else(|_| "sva_macros".to_string()),
             macro_loop: false,
             macro_speed: 1.0,
+        }
+    }
+}
+
+impl Settings {
+    /// All persisted fields as key=value lines. Recoil profiles live in
+    /// their own file, so they are not included here.
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("# Stalzone Vision Assist config\n");
+        macro_rules! line {
+            ($key:literal, $value:expr) => {
+                out.push_str(&format!("{}={}\n", $key, $value));
+            };
+        }
+        line!("model_path", self.model_path);
+        line!("use_gpu", self.use_gpu as u8);
+        line!("monitor_index", self.monitor_index);
+        line!("detection_size", self.detection_size);
+        line!("capture_fps", self.capture_fps);
+        line!("lead_ms", self.lead_ms);
+        line!("overlay_enabled", self.overlay_enabled as u8);
+        line!("collect_enabled", self.collect_enabled as u8);
+        line!("collect_dir", self.collect_dir);
+        line!("confidence", self.confidence);
+        line!("nms", self.nms);
+        line!("max_detections", self.max_detections);
+        line!("class_count", self.class_count);
+        line!("letterbox", self.letterbox as u8);
+        line!("min_box_height_percent", self.min_box_height_percent);
+        line!("max_box_height_percent", self.max_box_height_percent);
+        line!("min_box_aspect", self.min_box_aspect);
+        line!("max_box_aspect", self.max_box_aspect);
+        line!("temporal_enabled", self.temporal_enabled as u8);
+        line!("temporal_new_conf_boost", self.temporal_new_conf_boost);
+        line!("head_class", self.head_class);
+        line!("body_class", self.body_class);
+        line!("prefer_head", self.prefer_head as u8);
+        line!("body_y_offset", self.body_y_offset);
+        line!("fov_percent", self.fov_percent);
+        line!("aim_in_active_window", self.aim_in_active_window as u8);
+        line!("trigger_button", self.trigger_button);
+        line!("game_window", self.game_window);
+        line!("aim_speed", self.aim_speed);
+        line!("sens_x_px_per_count", self.sens_x_px_per_count);
+        line!("sens_y_px_per_count", self.sens_y_px_per_count);
+        line!("deadzone_px", self.deadzone_px);
+        line!("max_step", self.max_step);
+        line!("step_per_tick", self.step_per_tick);
+        line!("anti_recoil_enabled", self.anti_recoil_enabled as u8);
+        line!("wind_enabled", self.wind_enabled as u8);
+        line!("wind_g", self.wind_g);
+        line!("wind_w", self.wind_w);
+        line!("wind_m", self.wind_m);
+        line!("wind_d", self.wind_d);
+        line!("macro_dir", self.macro_dir);
+        line!("macro_loop", self.macro_loop as u8);
+        line!("macro_speed", self.macro_speed);
+        out
+    }
+
+    pub fn apply_text(&mut self, text: &str) {
+        fn f32_of(value: &str) -> Option<f32> {
+            value.trim().parse().ok()
+        }
+        fn f64_of(value: &str) -> Option<f64> {
+            value.trim().parse().ok()
+        }
+        fn usize_of(value: &str) -> Option<usize> {
+            value.trim().parse().ok()
+        }
+        fn u32_of(value: &str) -> Option<u32> {
+            value.trim().parse().ok()
+        }
+        fn u8_of(value: &str) -> Option<u8> {
+            value.trim().parse().ok()
+        }
+        fn bool_of(value: &str) -> bool {
+            matches!(value.trim(), "1" | "true")
+        }
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key {
+                "model_path" => self.model_path = value.to_string(),
+                "use_gpu" => self.use_gpu = bool_of(value),
+                "monitor_index" => self.monitor_index = usize_of(value).unwrap_or(self.monitor_index),
+                "detection_size" => self.detection_size = u32_of(value).unwrap_or(self.detection_size),
+                "capture_fps" => self.capture_fps = u32_of(value).unwrap_or(self.capture_fps),
+                "lead_ms" => self.lead_ms = f32_of(value).unwrap_or(self.lead_ms),
+                "overlay_enabled" => self.overlay_enabled = bool_of(value),
+                "collect_enabled" => self.collect_enabled = bool_of(value),
+                "collect_dir" => self.collect_dir = value.to_string(),
+                "confidence" => self.confidence = f32_of(value).unwrap_or(self.confidence),
+                "nms" => self.nms = f32_of(value).unwrap_or(self.nms),
+                "max_detections" => self.max_detections = usize_of(value).unwrap_or(self.max_detections),
+                "class_count" => self.class_count = usize_of(value).unwrap_or(self.class_count),
+                "letterbox" => self.letterbox = bool_of(value),
+                "min_box_height_percent" => self.min_box_height_percent = f32_of(value).unwrap_or(self.min_box_height_percent),
+                "max_box_height_percent" => self.max_box_height_percent = f32_of(value).unwrap_or(self.max_box_height_percent),
+                "min_box_aspect" => self.min_box_aspect = f32_of(value).unwrap_or(self.min_box_aspect),
+                "max_box_aspect" => self.max_box_aspect = f32_of(value).unwrap_or(self.max_box_aspect),
+                "temporal_enabled" => self.temporal_enabled = bool_of(value),
+                "temporal_new_conf_boost" => self.temporal_new_conf_boost = f32_of(value).unwrap_or(self.temporal_new_conf_boost),
+                "head_class" => self.head_class = usize_of(value).unwrap_or(self.head_class),
+                "body_class" => self.body_class = usize_of(value).unwrap_or(self.body_class),
+                "prefer_head" => self.prefer_head = bool_of(value),
+                "body_y_offset" => self.body_y_offset = f32_of(value).unwrap_or(self.body_y_offset),
+                "fov_percent" => self.fov_percent = f32_of(value).unwrap_or(self.fov_percent),
+                "aim_in_active_window" => self.aim_in_active_window = bool_of(value),
+                "trigger_button" => self.trigger_button = u8_of(value).unwrap_or(self.trigger_button),
+                "game_window" => self.game_window = value.to_string(),
+                "aim_speed" => self.aim_speed = f32_of(value).unwrap_or(self.aim_speed),
+                "sens_x_px_per_count" => self.sens_x_px_per_count = f32_of(value).unwrap_or(self.sens_x_px_per_count),
+                "sens_y_px_per_count" => self.sens_y_px_per_count = f32_of(value).unwrap_or(self.sens_y_px_per_count),
+                "deadzone_px" => self.deadzone_px = f32_of(value).unwrap_or(self.deadzone_px),
+                "max_step" => self.max_step = f32_of(value).unwrap_or(self.max_step),
+                "step_per_tick" => self.step_per_tick = f32_of(value).unwrap_or(self.step_per_tick),
+                "anti_recoil_enabled" => self.anti_recoil_enabled = bool_of(value),
+                "wind_enabled" => self.wind_enabled = bool_of(value),
+                "wind_g" => self.wind_g = f64_of(value).unwrap_or(self.wind_g),
+                "wind_w" => self.wind_w = f64_of(value).unwrap_or(self.wind_w),
+                "wind_m" => self.wind_m = f64_of(value).unwrap_or(self.wind_m),
+                "wind_d" => self.wind_d = f64_of(value).unwrap_or(self.wind_d),
+                "macro_dir" => self.macro_dir = value.to_string(),
+                "macro_loop" => self.macro_loop = bool_of(value),
+                "macro_speed" => self.macro_speed = f32_of(value).unwrap_or(self.macro_speed),
+                _ => {}
+            }
         }
     }
 }
@@ -212,8 +351,9 @@ pub struct Stats {
     pub aim_sent: (f32, f32),
     pub aim_age_ms: f32,
     pub firing: bool,
-    pub calibrated_sens: Option<f32>, // one-shot handoff from the aim thread
+    pub calibrated_sens: Option<(f32, f32)>, // one-shot handoff from the aim thread
     pub recoil_measured_px: Option<f32>, // view kick, px/s, from the detector
+    pub error_history: Vec<(f32, f32)>, // recent aim errors, for the graph
 }
 
 #[derive(Clone)]

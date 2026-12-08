@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 const INPUT_MOUSE: u32 = 0;
 const MOUSEEVENTF_MOVE: u32 = 0x0001;
 const VK_LBUTTON: i32 = 0x01;
+const VK_RBUTTON: i32 = 0x02;
+const VK_XBUTTON1: i32 = 0x05;
+const VK_MENU: i32 = 0x12;
 const VK_F2: i32 = 0x71;
 const VK_F3: i32 = 0x72;
 const VK_F4: i32 = 0x73;
@@ -146,14 +149,15 @@ fn run(shared: Arc<Shared>) {
         prev_f9 = f9;
         let running = shared.running.load(Ordering::Relaxed);
         let paused = shared.paused.load(Ordering::Relaxed);
-        // Left button is both the shot and the aim trigger: corrections are
-        // applied only while the player is actually firing.
-        let lmb = key_down(VK_LBUTTON);
+        // The shot is always LMB; the aim trigger is configurable.
+        let firing = key_down(VK_LBUTTON);
+        let trigger = trigger_down(settings.trigger_button);
         let ours = foreground_is_ours() && !settings.aim_in_active_window;
 
         let now = Instant::now();
         let lead_seconds = settings.lead_ms.max(0.0) as f64 / 1000.0;
-        let active = running && !paused && lmb && !ours;
+        let active = running && !paused && trigger && !ours;
+        let active_firing = running && !paused && firing && !ours;
         let (frame_w, frame_h, frame_origin) = {
             let stats = shared.stats.lock().unwrap();
             (stats.frame_size.0, stats.frame_size.1, stats.frame_origin)
@@ -181,12 +185,12 @@ fn run(shared: Arc<Shared>) {
             }
             if c.is_done() {
                 let sens = c.finish();
-                shared.set_stats(|s| s.calibrated_sens = sens.map(|v| v as f32));
+                shared.set_stats(|s| s.calibrated_sens = sens.map(|(x, y)| (x as f32, y as f32)));
                 set_aim_status(
                     &shared,
                     match sens {
-                        Some(v) => {
-                            if v >= 0.05 {
+                        Some((x, y)) => {
+                            if x >= 0.05 && y >= 0.05 {
                                 "калибровка: чувствительность измерена"
                             } else {
                                 "калибровка: подозрительно мало"
@@ -245,7 +249,7 @@ fn run(shared: Arc<Shared>) {
                     "{:.0},{:.1},{},{},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.0},{:.1},{:.0}",
                     trace_start.elapsed().as_secs_f64() * 1000.0,
                     age_ms,
-                    lmb as u8,
+                    firing as u8,
                     active as u8,
                     trace_det.0,
                     trace_det.1,
@@ -263,7 +267,11 @@ fn run(shared: Arc<Shared>) {
                 s.aim_error = (err_x as f32, err_y as f32);
                 s.aim_sent = (sent_before.0 as f32, sent_before.1 as f32);
                 s.aim_age_ms = age_ms as f32;
-                s.firing = lmb;
+                s.firing = firing;
+                s.error_history.push((err_x as f32, err_y as f32));
+                if s.error_history.len() > 240 {
+                    s.error_history.remove(0);
+                }
             });
         }
 
@@ -271,8 +279,8 @@ fn run(shared: Arc<Shared>) {
             "выключено"
         } else if paused {
             "пауза"
-        } else if !lmb {
-            "ЛКМ не нажата"
+        } else if !trigger {
+            "кнопка наведения не нажата"
         } else if ours {
             "окно программы активно"
         } else if point.is_some() {
@@ -311,15 +319,13 @@ fn run(shared: Arc<Shared>) {
                             // and that is exactly what circles the crosshair
                             // around the target.
                             let gain = settings.aim_speed.clamp(0.05, 1.0) as f64;
-                            let sens = settings.sens_px_per_count as f64;
                             // With a measured sensitivity the pixel error
-                            // becomes real mouse counts; without it the old
-                            // pixel heuristic is used.
-                            let (fx, fy) = if sens > 0.005 {
-                                (ex / sens, ey / sens)
-                            } else {
-                                (ex, ey)
-                            };
+                            // becomes real mouse counts, per axis; without it
+                            // the old pixel heuristic is used.
+                            let sens_x = settings.sens_x_px_per_count as f64;
+                            let sens_y = settings.sens_y_px_per_count as f64;
+                            let fx = if sens_x > 0.005 { ex / sens_x } else { ex };
+                            let fy = if sens_y > 0.005 { ey / sens_y } else { ey };
                             let rx = fx * gain - state.sent.0;
                             let ry = fy * gain - state.sent.1;
                             if rx * rx + ry * ry >= 1.0 {
@@ -376,7 +382,7 @@ fn run(shared: Arc<Shared>) {
         // per tick, so it can never become a jump.
         let dt = now.duration_since(last_tick).as_secs_f64().min(0.05);
         last_tick = now;
-        let recoil_profile = if active && settings.anti_recoil_enabled && point.is_none() {
+        let recoil_profile = if active_firing && settings.anti_recoil_enabled && point.is_none() {
             settings
                 .recoil_profiles
                 .get(shared.active_profile.load(Ordering::Relaxed))
@@ -603,9 +609,11 @@ pub(crate) fn aim_center(
 struct Calib {
     started: Instant,
     last: Option<(Instant, f32, f32)>, // published, raw x, raw y
-    sent_x: f64,
+    sent: (f64, f64),
+    axis_y: bool, // which axis the next burst uses
     direction: f64,
-    samples: Vec<f64>,
+    samples_x: Vec<f64>,
+    samples_y: Vec<f64>,
 }
 
 impl Calib {
@@ -615,9 +623,23 @@ impl Calib {
         Self {
             started: Instant::now(),
             last: None,
-            sent_x: 0.0,
+            sent: (0.0, 0.0),
+            axis_y: false,
             direction: 1.0,
-            samples: Vec::new(),
+            samples_x: Vec::new(),
+            samples_y: Vec::new(),
+        }
+    }
+
+    fn record(samples: &mut Vec<f64>, sent: f64, moved: f64) {
+        if sent.abs() < Self::BURST * 0.5 {
+            return;
+        }
+        // The camera moved with the sent counts, so the target moved the
+        // opposite way on screen.
+        let measured = -moved / sent;
+        if measured.is_finite() && measured > 0.01 && measured < 20.0 {
+            samples.push(measured);
         }
     }
 
@@ -625,38 +647,40 @@ impl Calib {
         if self.last.map(|l| l.0) == Some(published) {
             return;
         }
-        if let Some((_, px, _)) = self.last {
-            if self.sent_x.abs() >= Self::BURST * 0.5 {
-                // The camera moved with the sent counts, so the target moved
-                // the opposite way on screen.
-                let measured = -(x as f64 - px as f64) / self.sent_x;
-                if measured.is_finite() && measured > 0.01 && measured < 20.0 {
-                    self.samples.push(measured);
-                }
-            }
+        if let Some((_, px, py)) = self.last {
+            Self::record(&mut self.samples_x, self.sent.0, x as f64 - px as f64);
+            Self::record(&mut self.samples_y, self.sent.1, y as f64 - py as f64);
         }
         self.last = Some((published, x, y));
-        self.sent_x = 0.0;
+        self.sent = (0.0, 0.0);
         self.direction = -self.direction;
+        self.axis_y = !self.axis_y;
         let counts = Self::BURST * self.direction;
-        if send_move(counts as i32, 0) {
-            self.sent_x = counts;
+        // Alternate the axis so both sensitivities are measured in one run.
+        if self.axis_y {
+            if send_move(0, counts as i32) {
+                self.sent.1 = counts;
+            }
+        } else if send_move(counts as i32, 0) {
+            self.sent.0 = counts;
         }
     }
 
     fn is_done(&self) -> bool {
-        self.samples.len() >= 6
-            || (self.samples.len() >= 3 && self.started.elapsed() > Duration::from_secs(8))
-            || self.started.elapsed() > Duration::from_secs(30)
+        (self.samples_x.len() >= 3 && self.samples_y.len() >= 3)
+            || self.started.elapsed() > Duration::from_secs(20)
     }
 
-    fn finish(&self) -> Option<f64> {
-        if self.samples.len() < 3 {
-            return None;
-        }
-        let mut sorted = self.samples.clone();
-        sorted.sort_by(f64::total_cmp);
-        Some(sorted[sorted.len() / 2])
+    fn finish(&self) -> Option<(f64, f64)> {
+        let median = |samples: &[f64]| -> Option<f64> {
+            if samples.len() < 3 {
+                return None;
+            }
+            let mut sorted = samples.to_vec();
+            sorted.sort_by(f64::total_cmp);
+            Some(sorted[sorted.len() / 2])
+        };
+        Some((median(&self.samples_x)?, median(&self.samples_y)?))
     }
 }
 
@@ -676,6 +700,17 @@ fn linear_step(dx: f64, dy: f64, gain: f64, max_step: f64) -> (i32, i32) {
         }
     }
     (mx, my)
+}
+
+/// Which button (or key) holds the aim on.
+fn trigger_down(button: u8) -> bool {
+    match button {
+        1 => key_down(VK_RBUTTON),
+        2 => key_down(VK_XBUTTON1),
+        3 => key_down(VK_MENU),
+        4 => true, // always on
+        _ => key_down(VK_LBUTTON),
+    }
 }
 
 fn key_down(vk: i32) -> bool {
