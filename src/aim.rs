@@ -85,6 +85,7 @@ fn run(shared: Arc<Shared>) {
     let mut recoil_started: Option<Instant> = None;
     let mut recoil_accum = 0.0f64;
     let mut last_tick = Instant::now();
+    let mut measure_wait: Option<Instant> = None;
 
     while !shared.is_exiting() {
         let f2 = key_down(VK_F2);
@@ -111,6 +112,24 @@ fn run(shared: Arc<Shared>) {
             shared.collect_negative.store(true, Ordering::Relaxed);
         }
         prev_f5 = f5;
+
+        // While the detector measures recoil the mouse must stay untouched,
+        // otherwise the measured frame shift includes our own movement.
+        if shared.measure_recoil.load(Ordering::Relaxed) {
+            let started = *measure_wait.get_or_insert_with(Instant::now);
+            if started.elapsed() > Duration::from_secs(9) {
+                // The detector never got frames (model not loaded): give up.
+                shared.measure_recoil.store(false, Ordering::Relaxed);
+                measure_wait = None;
+                set_aim_status(&shared, "замер отдачи не удался");
+            } else {
+                set_aim_status(&shared, "замер отдачи… (держи огонь в стену)");
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+        } else {
+            measure_wait = None;
+        }
 
         let settings = shared.settings_snapshot();
         let running = shared.running.load(Ordering::Relaxed);

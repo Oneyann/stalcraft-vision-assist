@@ -196,6 +196,7 @@ pub struct Stats {
     pub aim_age_ms: f32,
     pub firing: bool,
     pub calibrated_sens: Option<f32>, // one-shot handoff from the aim thread
+    pub recoil_measured_px: Option<f32>, // view kick, px/s, from the detector
 }
 
 #[derive(Clone)]
@@ -262,6 +263,7 @@ pub struct Shared {
     pub collect_snapshot: AtomicBool, // F4: save the current frame manually
     pub collect_negative: AtomicBool, // F5: save the frame with empty labels
     pub calibrating: AtomicBool, // UI asks, aim thread measures and clears
+    pub measure_recoil: AtomicBool, // UI asks, detector measures frame shift
 }
 
 impl Shared {
@@ -279,6 +281,7 @@ impl Shared {
             collect_snapshot: AtomicBool::new(false),
             collect_negative: AtomicBool::new(false),
             calibrating: AtomicBool::new(false),
+            measure_recoil: AtomicBool::new(false),
         })
     }
 

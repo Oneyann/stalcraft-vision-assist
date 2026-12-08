@@ -37,6 +37,7 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
     let mut history: Vec<Detection> = Vec::new();
     let mut class_noise: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
     let mut last_collect = Instant::now() - Duration::from_secs(10);
+    let mut measure = RecoilMeasure::default();
 
     while !shared.is_exiting() {
         let settings = shared.settings_snapshot();
@@ -162,7 +163,182 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+
+        if shared
+            .measure_recoil
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            measure_recoil_frame(&shared, &settings, &frame, &mut measure);
+        } else {
+            measure = RecoilMeasure::default();
+        }
     }
+}
+
+/// One low-resolution grey patch of the scene, used to estimate how far the
+/// picture moved between two frames.
+struct GrayPatch {
+    data: Vec<u8>,
+    w: usize,
+    h: usize,
+    captured: Instant,
+}
+
+#[derive(Default)]
+struct RecoilMeasure {
+    prev: Option<GrayPatch>,
+    total_px: f64,
+    total_s: f64,
+    started: Option<Instant>,
+}
+
+/// While the user fires at a wall without moving the mouse, the view kicks up
+/// and the scene slides down on screen. Summing that shift over time gives
+/// the recoil speed in px/s, which the interface converts to counts with the
+/// calibrated sensitivity.
+fn measure_recoil_frame(
+    shared: &Shared,
+    settings: &crate::shared::Settings,
+    frame: &RawFrame,
+    m: &mut RecoilMeasure,
+) {
+    let started = *m.started.get_or_insert_with(Instant::now);
+    if started.elapsed() > Duration::from_secs(8) {
+        shared.measure_recoil.store(false, std::sync::atomic::Ordering::Relaxed);
+        *m = RecoilMeasure::default();
+        return;
+    }
+    let center = {
+        let stats = shared.stats.lock().unwrap();
+        crate::aim::aim_center(settings, frame.width, frame.height, stats.frame_origin)
+    };
+    let Some(current) = gray_patch(
+        &frame.rgba,
+        frame.width,
+        frame.height,
+        center.0 as i32,
+        center.1 as i32,
+        frame.captured,
+    ) else {
+        return;
+    };
+    if let Some(prev) = m.prev.take() {
+        let dt = current.captured.duration_since(prev.captured).as_secs_f64();
+        // Ignore stale or skipped frames: they are not one recoil step.
+        if (0.005..0.2).contains(&dt) {
+            if let Some(dy) = estimate_dy(&prev, &current) {
+                m.total_px += dy as f64;
+                m.total_s += dt;
+            }
+        }
+    }
+    m.prev = Some(current);
+    if m.total_s >= 2.0 {
+        let px_per_s = (m.total_px / m.total_s) as f32;
+        shared.set_stats(|s| s.recoil_measured_px = Some(px_per_s));
+        shared.measure_recoil.store(false, std::sync::atomic::Ordering::Relaxed);
+        *m = RecoilMeasure::default();
+    }
+}
+
+fn gray_patch(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    cx: i32,
+    cy: i32,
+    captured: Instant,
+) -> Option<GrayPatch> {
+    // Above the crosshair: wall texture, away from muzzle flash and the weapon.
+    let x0 = (cx - 150).max(0) as usize;
+    let x1 = ((cx + 150).max(0) as u32).min(w) as usize;
+    let y0 = (cy - 300).max(0) as usize;
+    let y1 = ((cy - 80).max(0) as u32).min(h) as usize;
+    if x1 <= x0 + 16 || y1 <= y0 + 16 {
+        return None;
+    }
+    let step = 4;
+    let pw = (x1 - x0) / step;
+    let ph = (y1 - y0) / step;
+    let mut data = Vec::with_capacity(pw * ph);
+    let stride = w as usize;
+    for row in 0..ph {
+        let y = y0 + row * step;
+        for col in 0..pw {
+            let x = x0 + col * step;
+            let i = (y * stride + x) * 4;
+            let gray = (rgba[i] as u32 * 77 + rgba[i + 1] as u32 * 150 + rgba[i + 2] as u32 * 29)
+                >> 8;
+            data.push(gray as u8);
+        }
+    }
+    Some(GrayPatch {
+        data,
+        w: pw,
+        h: ph,
+        captured,
+    })
+}
+
+/// Vertical shift of the scene between two patches: positive means the
+/// content moved down, i.e. the camera kicked up. `None` when the frames do
+/// not match (muzzle flash, cut, big motion) or the shift is at the limit.
+fn estimate_dy(prev: &GrayPatch, cur: &GrayPatch) -> Option<i32> {
+    const MAX_SHIFT: i32 = 40;
+    if prev.w != cur.w || prev.h != cur.h {
+        return None;
+    }
+    let cost = |dy: i32| -> Option<f64> {
+        let y0 = (-dy).max(0) as usize;
+        let y1 = ((prev.h as i32 - dy).max(0) as usize).min(prev.h);
+        if y1 <= y0 + 4 {
+            return None;
+        }
+        let mut sum = 0u64;
+        let mut n = 0u64;
+        let mut y = y0;
+        while y < y1 {
+            let cy = (y as i32 + dy) as usize;
+            let row_prev = &prev.data[y * prev.w..(y + 1) * prev.w];
+            let row_cur = &cur.data[cy * cur.w..(cy + 1) * cur.w];
+            let mut x = 0;
+            while x < prev.w {
+                sum += (row_prev[x] as i32 - row_cur[x] as i32).unsigned_abs() as u64;
+                n += 1;
+                x += 2;
+            }
+            y += 2;
+        }
+        if n == 0 {
+            None
+        } else {
+            Some(sum as f64 / n as f64)
+        }
+    };
+
+    let mut best: Option<(f64, i32)> = None;
+    let mut dy = -MAX_SHIFT;
+    while dy <= MAX_SHIFT {
+        if let Some(c) = cost(dy) {
+            if best.map_or(true, |(bc, _)| c < bc) {
+                best = Some((c, dy));
+            }
+        }
+        dy += 2;
+    }
+    let (best_cost, best_dy) = best?;
+    // Refine around the coarse winner.
+    for candidate in [best_dy - 1, best_dy + 1] {
+        if let Some(c) = cost(candidate) {
+            if c < best_cost {
+                return Some(candidate);
+            }
+        }
+    }
+    if best_cost > 40.0 || best_dy.abs() >= MAX_SHIFT {
+        return None;
+    }
+    Some(best_dy)
 }
 
 fn create_session(

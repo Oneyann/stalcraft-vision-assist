@@ -35,6 +35,7 @@ struct App {
     monitors: Vec<MonitorEntry>,
     monitor_error: String,
     windows: Vec<String>,
+    recoil_note: String,
 }
 
 struct MonitorEntry {
@@ -62,6 +63,7 @@ impl App {
             monitors: Vec::new(),
             monitor_error: String::new(),
             windows: Vec::new(),
+            recoil_note: String::new(),
         };
         app.refresh_monitors();
         app.windows = game_window::list_windows();
@@ -392,6 +394,47 @@ impl App {
                 &mut self.settings.anti_recoil_enabled,
                 "Тянуть вниз при стрельбе без видимой цели",
             );
+            // Measurement result from the detector: convert px/s into counts
+            // with the calibrated sensitivity.
+            if let Some(px) = self.shared.stats.lock().unwrap().recoil_measured_px.take() {
+                let sens = self.settings.sens_px_per_count;
+                if sens > 0.005 {
+                    let counts = (px / sens).clamp(0.0, 300.0);
+                    self.settings.anti_recoil_pull = counts;
+                    self.settings.anti_recoil_enabled = true;
+                    self.recoil_note = format!(
+                        "отдача ≈ {px:.0} px/с = {counts:.0} счётчиков/с — тяга обновлена"
+                    );
+                } else {
+                    self.recoil_note = format!(
+                        "отдача ≈ {px:.0} px/с. Сначала откалибруй чувствительность, чтобы перевести в счётчики."
+                    );
+                }
+            }
+            let measuring = self.shared.measure_recoil.load(Ordering::Relaxed);
+            ui.horizontal(|ui| {
+                let ready = self.shared.running.load(Ordering::Relaxed)
+                    && !measuring
+                    && !self.shared.calibrating.load(Ordering::Relaxed);
+                if ui
+                    .add_enabled(ready, egui::Button::new("Замерить отдачу"))
+                    .on_hover_text("Стреляй в стену, не двигая мышь, пока идёт замер")
+                    .clicked()
+                {
+                    self.recoil_note.clear();
+                    self.shared.measure_recoil.store(true, Ordering::Relaxed);
+                }
+                if measuring {
+                    ui.label("замер… держи огонь, мышь не двигай");
+                }
+            });
+            if !self.recoil_note.is_empty() {
+                ui.label(
+                    egui::RichText::new(&self.recoil_note)
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+            }
             if self.settings.anti_recoil_enabled {
                 ui.add(
                     egui::Slider::new(&mut self.settings.anti_recoil_pull, 0.0..=300.0)
