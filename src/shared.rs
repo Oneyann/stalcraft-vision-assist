@@ -103,6 +103,12 @@ pub struct Settings {
     pub deadzone_px: f32,       // stop correcting inside this radius
     pub max_step: f32,          // total counts allowed per detection frame
     pub step_per_tick: f32,     // counts per 1 ms tick: spreads the budget
+
+    // Anti-recoil: pull down while firing without a visible target.
+    pub anti_recoil_enabled: bool,
+    pub anti_recoil_pull: f32,     // counts per second at strength 1
+    pub anti_recoil_strength: f32, // multiplier
+    pub anti_recoil_ramp_ms: f32,  // time to reach full pull
     pub wind_enabled: bool,
     pub wind_g: f64,
     pub wind_w: f64,
@@ -153,6 +159,10 @@ impl Default for Settings {
             deadzone_px: 16.0,
             max_step: 30.0,
             step_per_tick: 1.0,
+            anti_recoil_enabled: false,
+            anti_recoil_pull: 60.0,
+            anti_recoil_strength: 1.0,
+            anti_recoil_ramp_ms: 150.0,
             wind_enabled: false,
             wind_g: 9.0,
             wind_w: 0.0,

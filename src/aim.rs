@@ -80,6 +80,11 @@ fn run(shared: Arc<Shared>) {
     let mut last_logged: Option<Instant> = None;
     let trace_start = Instant::now();
     let mut calib: Option<Calib> = None;
+    // Anti-recoil bookkeeping: when firing started, fractional counts left
+    // over, and the time of the previous tick for dt.
+    let mut recoil_started: Option<Instant> = None;
+    let mut recoil_accum = 0.0f64;
+    let mut last_tick = Instant::now();
 
     while !shared.is_exiting() {
         let f2 = key_down(VK_F2);
@@ -332,6 +337,33 @@ fn run(shared: Arc<Shared>) {
                     s.target = None;
                 });
             }
+        }
+
+        // Anti-recoil: only while firing and with no visible target, because
+        // a visible target is already handled by the aim loop and the two
+        // would fight each other. A smooth ramped pull, at most one count
+        // per tick, so it can never become a jump.
+        let dt = now.duration_since(last_tick).as_secs_f64().min(0.05);
+        last_tick = now;
+        if active && settings.anti_recoil_enabled && point.is_none() {
+            let started = *recoil_started.get_or_insert(now);
+            let ramp_s = settings.anti_recoil_ramp_ms as f64 / 1000.0;
+            let ramp = if ramp_s <= 0.0 {
+                1.0
+            } else {
+                (now.duration_since(started).as_secs_f64() / ramp_s).min(1.0)
+            };
+            let pull = (settings.anti_recoil_pull as f64 * settings.anti_recoil_strength as f64)
+                .clamp(0.0, 600.0);
+            recoil_accum += pull * ramp * dt;
+            let step = recoil_accum.trunc().clamp(-2.0, 2.0);
+            if step != 0.0 {
+                recoil_accum -= step;
+                send_move(0, step as i32);
+            }
+        } else {
+            recoil_started = None;
+            recoil_accum = 0.0;
         }
 
         std::thread::sleep(Duration::from_millis(1));

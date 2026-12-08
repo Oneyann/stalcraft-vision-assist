@@ -387,6 +387,34 @@ impl App {
             }
 
             ui.separator();
+            ui.heading("Отдача (anti-recoil)");
+            ui.checkbox(
+                &mut self.settings.anti_recoil_enabled,
+                "Тянуть вниз при стрельбе без видимой цели",
+            );
+            if self.settings.anti_recoil_enabled {
+                ui.add(
+                    egui::Slider::new(&mut self.settings.anti_recoil_pull, 0.0..=300.0)
+                        .text("Тяга, счётчиков/с"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.settings.anti_recoil_strength, 0.1..=2.0)
+                        .text("Сила"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.settings.anti_recoil_ramp_ms, 0.0..=600.0)
+                        .text("Разгон, мс"),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Стреляй в стену: ползёт вверх - увеличь тягу, вниз - уменьши. При видимой цели aim сам гасит отдачу.",
+                    )
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
+            }
+
+            ui.separator();
             ui.heading("Калибровка чувствительности");
             // Handoff from the aim thread: it measures, we store it here.
             if let Some(measured) = self.shared.stats.lock().unwrap().calibrated_sens.take() {
