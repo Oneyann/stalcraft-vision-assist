@@ -263,7 +263,8 @@ fn draw_fov(buffer: &mut [u8], width: usize, height: usize, fov_percent: f32) {
     let fov = (fov_percent / 100.0).max(0.01);
     let cx = width as f32 / 2.0;
     let cy = height as f32 / 2.0;
-    draw_ellipse(buffer, width, height, cx, cy, cx * fov, cy * fov, FOV_COLOR);
+    let radius = cx.min(cy) * fov;
+    draw_ellipse(buffer, width, height, cx, cy, radius, radius, FOV_COLOR);
     draw_line(buffer, width, height, cx as i32 - 8, cy as i32, cx as i32 + 8, cy as i32, FOV_COLOR);
     draw_line(buffer, width, height, cx as i32, cy as i32 - 8, cx as i32, cy as i32 + 8, FOV_COLOR);
 }

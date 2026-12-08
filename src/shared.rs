@@ -93,7 +93,7 @@ pub struct Settings {
     pub body_class: usize,
     pub prefer_head: bool,
     pub body_y_offset: f32, // fraction of the box height
-    pub fov_percent: f32,    // ellipse half-size as % of the screen half-size
+    pub fov_percent: f32,    // circle radius as % of the smaller screen half-size
     pub aim_in_active_window: bool, // test mode: aim while our own window is focused
 
     // Movement

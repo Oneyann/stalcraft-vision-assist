@@ -510,9 +510,10 @@ impl App {
         }
 
         let fov = (self.settings.fov_percent / 100.0).max(0.01);
+        let radius = rect.width().min(rect.height()) / 2.0 * fov;
         painter.add(egui::Shape::ellipse_stroke(
             rect.center(),
-            egui::vec2(rect.width() / 2.0 * fov, rect.height() / 2.0 * fov),
+            egui::vec2(radius, radius),
             egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 255, 130)),
         ));
 

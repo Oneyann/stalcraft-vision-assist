@@ -354,9 +354,13 @@ fn pick_target(
 
     let cx = frame_w as f32 / 2.0;
     let cy = frame_h as f32 / 2.0;
+    // A circle, not an ellipse: pixels are square, so an equal pixel
+    // distance is an equal angular distance. Scaling each axis by its own
+    // half-size made the horizontal reach 1.78x the vertical on 16:9.
     let fov = (settings.fov_percent / 100.0).max(0.01);
-    let rx = cx * fov;
-    let ry = cy * fov;
+    let radius = cx.min(cy) * fov;
+    let rx = radius;
+    let ry = radius;
 
     // With a live track only accept candidates near its prediction: this is
     // what stops the target from flipping between boxes.
