@@ -422,6 +422,7 @@ pub struct Shared {
     pub calibrating: AtomicBool, // UI asks, aim thread measures and clears
     pub measure_recoil: AtomicBool, // UI asks, detector measures frame shift
     pub active_profile: AtomicUsize, // index into Settings::recoil_profiles
+    pub firing: AtomicBool, // LMB held: the detector only measures recoil then
 }
 
 impl Shared {
@@ -441,6 +442,7 @@ impl Shared {
             calibrating: AtomicBool::new(false),
             measure_recoil: AtomicBool::new(false),
             active_profile: AtomicUsize::new(0),
+            firing: AtomicBool::new(false),
         })
     }
 

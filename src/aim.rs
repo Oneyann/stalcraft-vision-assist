@@ -98,11 +98,16 @@ fn run(shared: Arc<Shared>) {
         }
         prev_f5 = f5;
 
+        // The detector only accumulates recoil while the player is actually
+        // firing, so expose the shot state first.
+        let firing = key_down(VK_LBUTTON);
+        shared.firing.store(firing, Ordering::Relaxed);
+
         // While the detector measures recoil the mouse must stay untouched,
         // otherwise the measured frame shift includes our own movement.
         if shared.measure_recoil.load(Ordering::Relaxed) {
             let started = *measure_wait.get_or_insert_with(Instant::now);
-            if started.elapsed() > Duration::from_secs(9) {
+            if started.elapsed() > Duration::from_secs(15) {
                 // The detector never got frames (model not loaded): give up.
                 shared.measure_recoil.store(false, Ordering::Relaxed);
                 measure_wait = None;
@@ -130,7 +135,6 @@ fn run(shared: Arc<Shared>) {
         let running = shared.running.load(Ordering::Relaxed);
         let paused = shared.paused.load(Ordering::Relaxed);
         // The shot is always LMB; the aim trigger is configurable.
-        let firing = key_down(VK_LBUTTON);
         let trigger = trigger_down(settings.trigger_button);
         let ours = foreground_is_ours() && !settings.aim_in_active_window;
 
@@ -362,7 +366,10 @@ fn run(shared: Arc<Shared>) {
         // per tick, so it can never become a jump.
         let dt = now.duration_since(last_tick).as_secs_f64().min(0.05);
         last_tick = now;
-        let recoil_profile = if active_firing && settings.anti_recoil_enabled && point.is_none() {
+        // Runs whenever the shot is held, also with a visible target: the
+        // pull is counted into `sent`, so the aim loop subtracts it instead
+        // of fighting it.
+        let recoil_profile = if active_firing && settings.anti_recoil_enabled {
             settings
                 .recoil_profiles
                 .get(shared.active_profile.load(Ordering::Relaxed))
@@ -383,7 +390,9 @@ fn run(shared: Arc<Shared>) {
             let step = recoil_accum.trunc().clamp(-2.0, 2.0);
             if step != 0.0 {
                 recoil_accum -= step;
-                send_move(0, step as i32);
+                if send_move(0, step as i32) {
+                    state.sent.1 += step;
+                }
             }
         } else {
             recoil_started = None;
@@ -429,7 +438,9 @@ fn pick_target(
         }
         let (x, mut y) = det.center();
         if det.class == settings.body_class && det.class != settings.head_class {
-            y += det.h * settings.body_y_offset;
+            // Upper chest by default: the centre of a full-body box is the
+            // belly, which is where shots were landing.
+            y = det.y + det.h * (0.3 + settings.body_y_offset);
         }
         let nx = (x - cx) / rx;
         let ny = (y - cy) / ry;

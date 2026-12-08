@@ -76,6 +76,18 @@ impl App {
         if let Ok(text) = std::fs::read_to_string(config_path()) {
             app.settings.apply_text(&text);
         }
+        // Windowed games put their crosshair at the client centre, not at the
+        // monitor centre: pick the game window automatically if it is listed.
+        if app.settings.game_window.is_empty() {
+            if let Some(title) = app
+                .windows
+                .iter()
+                .find(|title| title.to_lowercase().contains("stalcraft"))
+                .cloned()
+            {
+                app.settings.game_window = title;
+            }
+        }
         app.last_config = app.settings.to_text();
         app
     }
@@ -148,6 +160,14 @@ impl App {
                 },
             );
 
+            if self.settings.sens_x_px_per_count <= 0.0
+                && self.settings.sens_y_px_per_count <= 0.0
+            {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 170, 60),
+                    "⚠ не откалибровано",
+                );
+            }
             ui.separator();
             ui.label(format!(
                 "ошибка {:.0},{:.0} · счётчики {:.0},{:.0} · кадр {:.0}мс{}",
@@ -373,7 +393,7 @@ impl App {
                         .color(egui::Color32::GRAY),
                 );
                 ui.checkbox(&mut self.settings.prefer_head, "Приоритет головы");
-                ui.add(egui::Slider::new(&mut self.settings.body_y_offset, -0.5..=0.5).text("Смещение точки по телу"));
+                ui.add(egui::Slider::new(&mut self.settings.body_y_offset, -0.5..=0.5).text("Смещение точки по телу (0 = верх корпуса)"));
                 ui.add(egui::Slider::new(&mut self.settings.fov_percent, 5.0..=100.0).text("FOV, % экрана"));
                 ui.horizontal(|ui| {
                     ui.label("Кнопка наведения:");
@@ -453,8 +473,11 @@ impl App {
                             profile.pull = counts;
                         }
                         self.settings.anti_recoil_enabled = true;
-                        self.recoil_note =
-                            format!("отдача ≈ {px:.0} px/с = {counts:.0} счётчиков/с — профиль обновлён");
+                        self.recoil_note = if px < 5.0 {
+                            "отдача почти не обнаружена: держи огонь всё время замера и не двигай мышь".to_string()
+                        } else {
+                            format!("отдача ≈ {px:.0} px/с = {counts:.0} счётчиков/с — профиль обновлён")
+                        };
                         save_recoil_profiles(&self.settings.recoil_profiles);
                     } else {
                         self.recoil_note = format!(

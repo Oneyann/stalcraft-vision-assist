@@ -202,8 +202,17 @@ fn measure_recoil_frame(
     frame: &RawFrame,
     m: &mut RecoilMeasure,
 ) {
+    // Only while the shot is actually held: switching to the game, walking
+    // or standing still must not eat the measurement window.
+    if !shared
+        .firing
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        m.prev = None;
+        return;
+    }
     let started = *m.started.get_or_insert_with(Instant::now);
-    if started.elapsed() > Duration::from_secs(8) {
+    if started.elapsed() > Duration::from_secs(12) {
         shared.measure_recoil.store(false, std::sync::atomic::Ordering::Relaxed);
         *m = RecoilMeasure::default();
         return;
