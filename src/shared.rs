@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 /// Must match the eframe window title: the aim loop uses it to ignore input
 /// while the user is interacting with our own interface.
-pub const WINDOW_TITLE: &str = "Stalcraft Vision Assist";
+pub const WINDOW_TITLE: &str = "Stalzone Vision Assist";
 
 /// A captured screen frame in RGBA8, top-left origin.
 #[derive(Clone)]

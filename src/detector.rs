@@ -20,7 +20,7 @@ pub fn spawn(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
 }
 
 fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
-    let env = match ort::init().with_name("stalcraft_vision_assist").build() {
+    let env = match ort::init().with_name("stalzone_vision_assist").build() {
         Ok(env) => env,
         Err(err) => {
             *shared.model.lock().unwrap() = ModelStatus::Error(format!("ONNX Runtime init failed: {err}"));

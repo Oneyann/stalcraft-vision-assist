@@ -1,5 +1,5 @@
 r"""Fine-tune the YOLO model on the original dataset plus frames captured by
-Stalcraft Vision Assist (F4 or the auto collector).
+Stalzone Vision Assist (F4 or the auto collector).
 
 Run with the Python from your ultralytics venv, for example:
   C:\Users\User\Desktop\yolo-project\.venv\Scripts\python.exe retrain.py

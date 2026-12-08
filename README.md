@@ -1,6 +1,6 @@
-# Stalcraft Vision Assist
+# Stalzone Vision Assist
 
-Минимальная Rust-версия [sunone_aimbot_2](https://github.com/SunOner/sunone_aimbot_2) для Windows:
+Минимальный aim-assist на Rust для Windows:
 захват экрана → ONNX-детекция → наведение мышью. Настройки и превью - в одном окне на egui.
 
 ## Возможности
@@ -31,7 +31,7 @@
 cargo +stable-x86_64-pc-windows-msvc build --release
 ```
 
-Готовый `stalcraft_vision_assist.exe` появится в `target\release\`.
+Готовый `stalzone_vision_assist.exe` появится в `target\release\`.
 
 ## Использование
 
