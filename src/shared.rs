@@ -1,5 +1,5 @@
 // Shared state between the UI, capture, inference and aiming threads.
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,26 @@ pub struct DetectionSet {
     pub published: Instant,
 }
 
+/// Recoil compensation for one weapon.
+#[derive(Clone)]
+pub struct RecoilProfile {
+    pub name: String,
+    pub pull: f32,     // counts per second
+    pub strength: f32, // multiplier
+    pub ramp_ms: f32,  // time to reach full pull
+}
+
+impl Default for RecoilProfile {
+    fn default() -> Self {
+        Self {
+            name: "Оружие 1".to_string(),
+            pull: 60.0,
+            strength: 1.0,
+            ramp_ms: 150.0,
+        }
+    }
+}
+
 /// Everything the user configures in the interface.
 #[derive(Clone)]
 pub struct Settings {
@@ -105,10 +125,9 @@ pub struct Settings {
     pub step_per_tick: f32,     // counts per 1 ms tick: spreads the budget
 
     // Anti-recoil: pull down while firing without a visible target.
+    // Every weapon has its own profile; F9 cycles them in game.
     pub anti_recoil_enabled: bool,
-    pub anti_recoil_pull: f32,     // counts per second at strength 1
-    pub anti_recoil_strength: f32, // multiplier
-    pub anti_recoil_ramp_ms: f32,  // time to reach full pull
+    pub recoil_profiles: Vec<RecoilProfile>,
     pub wind_enabled: bool,
     pub wind_g: f64,
     pub wind_w: f64,
@@ -160,9 +179,7 @@ impl Default for Settings {
             max_step: 30.0,
             step_per_tick: 1.0,
             anti_recoil_enabled: false,
-            anti_recoil_pull: 60.0,
-            anti_recoil_strength: 1.0,
-            anti_recoil_ramp_ms: 150.0,
+            recoil_profiles: vec![RecoilProfile::default()],
             wind_enabled: false,
             wind_g: 9.0,
             wind_w: 0.0,
@@ -264,6 +281,7 @@ pub struct Shared {
     pub collect_negative: AtomicBool, // F5: save the frame with empty labels
     pub calibrating: AtomicBool, // UI asks, aim thread measures and clears
     pub measure_recoil: AtomicBool, // UI asks, detector measures frame shift
+    pub active_profile: AtomicUsize, // index into Settings::recoil_profiles
 }
 
 impl Shared {
@@ -282,6 +300,7 @@ impl Shared {
             collect_negative: AtomicBool::new(false),
             calibrating: AtomicBool::new(false),
             measure_recoil: AtomicBool::new(false),
+            active_profile: AtomicUsize::new(0),
         })
     }
 

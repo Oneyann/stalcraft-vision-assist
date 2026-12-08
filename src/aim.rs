@@ -14,6 +14,7 @@ const VK_F2: i32 = 0x71;
 const VK_F3: i32 = 0x72;
 const VK_F4: i32 = 0x73;
 const VK_F5: i32 = 0x74;
+const VK_F9: i32 = 0x78;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -61,6 +62,7 @@ fn run(shared: Arc<Shared>) {
     let mut prev_f3 = false;
     let mut prev_f4 = false;
     let mut prev_f5 = false;
+    let mut prev_f9 = false;
     let mut state = AimState::new();
 
     // Diagnostic trace: one row per published detection. Located next to the
@@ -132,6 +134,16 @@ fn run(shared: Arc<Shared>) {
         }
 
         let settings = shared.settings_snapshot();
+        // F9 cycles the weapon profile during play.
+        let f9 = key_down(VK_F9);
+        if f9 && !prev_f9 {
+            let len = settings.recoil_profiles.len().max(1);
+            let index = shared.active_profile.load(Ordering::Relaxed);
+            shared
+                .active_profile
+                .store((index + 1) % len, Ordering::Relaxed);
+        }
+        prev_f9 = f9;
         let running = shared.running.load(Ordering::Relaxed);
         let paused = shared.paused.load(Ordering::Relaxed);
         // Left button is both the shot and the aim trigger: corrections are
@@ -364,16 +376,23 @@ fn run(shared: Arc<Shared>) {
         // per tick, so it can never become a jump.
         let dt = now.duration_since(last_tick).as_secs_f64().min(0.05);
         last_tick = now;
-        if active && settings.anti_recoil_enabled && point.is_none() {
+        let recoil_profile = if active && settings.anti_recoil_enabled && point.is_none() {
+            settings
+                .recoil_profiles
+                .get(shared.active_profile.load(Ordering::Relaxed))
+                .or_else(|| settings.recoil_profiles.first())
+        } else {
+            None
+        };
+        if let Some(profile) = recoil_profile {
             let started = *recoil_started.get_or_insert(now);
-            let ramp_s = settings.anti_recoil_ramp_ms as f64 / 1000.0;
+            let ramp_s = profile.ramp_ms as f64 / 1000.0;
             let ramp = if ramp_s <= 0.0 {
                 1.0
             } else {
                 (now.duration_since(started).as_secs_f64() / ramp_s).min(1.0)
             };
-            let pull = (settings.anti_recoil_pull as f64 * settings.anti_recoil_strength as f64)
-                .clamp(0.0, 600.0);
+            let pull = (profile.pull as f64 * profile.strength as f64).clamp(0.0, 600.0);
             recoil_accum += pull * ramp * dt;
             let step = recoil_accum.trunc().clamp(-2.0, 2.0);
             if step != 0.0 {

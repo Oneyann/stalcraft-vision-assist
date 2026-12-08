@@ -67,6 +67,9 @@ impl App {
         };
         app.refresh_monitors();
         app.windows = game_window::list_windows();
+        if let Some(list) = load_recoil_profiles() {
+            app.settings.recoil_profiles = list;
+        }
         app
     }
 
@@ -389,27 +392,95 @@ impl App {
             }
 
             ui.separator();
-            ui.heading("Отдача (anti-recoil)");
+            ui.heading("Отдача (anti-recoil) по оружию");
             ui.checkbox(
                 &mut self.settings.anti_recoil_enabled,
                 "Тянуть вниз при стрельбе без видимой цели",
             );
+            // F9 in game changes this index; everything below edits that profile.
+            let mut selected = self
+                .shared
+                .active_profile
+                .load(Ordering::Relaxed)
+                .min(self.settings.recoil_profiles.len().saturating_sub(1));
             // Measurement result from the detector: convert px/s into counts
-            // with the calibrated sensitivity.
+            // with the calibrated sensitivity and store it in this profile.
             if let Some(px) = self.shared.stats.lock().unwrap().recoil_measured_px.take() {
                 let sens = self.settings.sens_px_per_count;
                 if sens > 0.005 {
                     let counts = (px / sens).clamp(0.0, 300.0);
-                    self.settings.anti_recoil_pull = counts;
+                    if let Some(profile) = self.settings.recoil_profiles.get_mut(selected) {
+                        profile.pull = counts;
+                    }
                     self.settings.anti_recoil_enabled = true;
-                    self.recoil_note = format!(
-                        "отдача ≈ {px:.0} px/с = {counts:.0} счётчиков/с — тяга обновлена"
-                    );
+                    self.recoil_note =
+                        format!("отдача ≈ {px:.0} px/с = {counts:.0} счётчиков/с — профиль обновлён");
+                    save_recoil_profiles(&self.settings.recoil_profiles);
                 } else {
                     self.recoil_note = format!(
                         "отдача ≈ {px:.0} px/с. Сначала откалибруй чувствительность, чтобы перевести в счётчики."
                     );
                 }
+            }
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.label("Профиль:");
+                egui::ComboBox::from_id_salt("recoil_profile")
+                    .selected_text(
+                        self.settings
+                            .recoil_profiles
+                            .get(selected)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "нет".to_string()),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (index, profile) in self.settings.recoil_profiles.iter().enumerate() {
+                            ui.selectable_value(&mut selected, index, &profile.name);
+                        }
+                    });
+                if ui.button("＋").on_hover_text("Добавить оружие").clicked() {
+                    let name = format!("Оружие {}", self.settings.recoil_profiles.len() + 1);
+                    self.settings.recoil_profiles.push(shared::RecoilProfile {
+                        name,
+                        ..Default::default()
+                    });
+                    selected = self.settings.recoil_profiles.len() - 1;
+                    changed = true;
+                }
+                if ui
+                    .add_enabled(self.settings.recoil_profiles.len() > 1, egui::Button::new("−"))
+                    .on_hover_text("Удалить профиль")
+                    .clicked()
+                {
+                    self.settings.recoil_profiles.remove(selected);
+                    selected = selected.min(self.settings.recoil_profiles.len() - 1);
+                    changed = true;
+                }
+                ui.label(
+                    egui::RichText::new("F9 - следующее оружие")
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+            });
+            if selected != self.shared.active_profile.load(Ordering::Relaxed) {
+                self.shared.active_profile.store(selected, Ordering::Relaxed);
+            }
+            if let Some(profile) = self.settings.recoil_profiles.get_mut(selected) {
+                changed |= ui
+                    .add(egui::TextEdit::singleline(&mut profile.name).hint_text("название оружия"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut profile.pull, 0.0..=300.0).text("Тяга, счётчиков/с"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut profile.strength, 0.1..=2.0).text("Сила"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut profile.ramp_ms, 0.0..=600.0).text("Разгон, мс"))
+                    .changed();
+            }
+            if changed {
+                save_recoil_profiles(&self.settings.recoil_profiles);
             }
             let measuring = self.shared.measure_recoil.load(Ordering::Relaxed);
             ui.horizontal(|ui| {
@@ -435,27 +506,13 @@ impl App {
                         .color(egui::Color32::GRAY),
                 );
             }
-            if self.settings.anti_recoil_enabled {
-                ui.add(
-                    egui::Slider::new(&mut self.settings.anti_recoil_pull, 0.0..=300.0)
-                        .text("Тяга, счётчиков/с"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.settings.anti_recoil_strength, 0.1..=2.0)
-                        .text("Сила"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.settings.anti_recoil_ramp_ms, 0.0..=600.0)
-                        .text("Разгон, мс"),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "Стреляй в стену: ползёт вверх - увеличь тягу, вниз - уменьши. При видимой цели aim сам гасит отдачу.",
-                    )
-                    .small()
-                    .color(egui::Color32::GRAY),
-                );
-            }
+            ui.label(
+                egui::RichText::new(
+                    "Стреляй в стену: ползёт вверх - увеличь тягу, вниз - уменьши. При видимой цели aim сам гасит отдачу.",
+                )
+                .small()
+                .color(egui::Color32::GRAY),
+            );
 
             ui.separator();
             ui.heading("Калибровка чувствительности");
@@ -703,6 +760,56 @@ impl Drop for App {
     fn drop(&mut self) {
         self.shared.exit.store(true, Ordering::Relaxed);
     }
+}
+
+fn profiles_path() -> std::path::PathBuf {
+    std::env::var("APPDATA")
+        .map(|p| {
+            std::path::PathBuf::from(p)
+                .join("stalzone_vision_assist")
+                .join("recoil_profiles.txt")
+        })
+        .unwrap_or_else(|_| std::path::PathBuf::from("recoil_profiles.txt"))
+}
+
+fn load_recoil_profiles() -> Option<Vec<shared::RecoilProfile>> {
+    let text = std::fs::read_to_string(profiles_path()).ok()?;
+    let mut list = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        list.push(shared::RecoilProfile {
+            name: parts[0].to_string(),
+            pull: parts[1].parse().unwrap_or(60.0),
+            strength: parts[2].parse().unwrap_or(1.0),
+            ramp_ms: parts[3].parse().unwrap_or(150.0),
+        });
+    }
+    if list.is_empty() { None } else { Some(list) }
+}
+
+fn save_recoil_profiles(list: &[shared::RecoilProfile]) {
+    let path = profiles_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut text = String::from("# name|pull|strength|ramp_ms\n");
+    for profile in list {
+        text.push_str(&format!(
+            "{}|{:.2}|{:.2}|{:.0}\n",
+            profile.name.replace('|', " "),
+            profile.pull,
+            profile.strength,
+            profile.ramp_ms
+        ));
+    }
+    let _ = std::fs::write(path, text);
 }
 
 fn short_path(path: &str) -> String {
