@@ -118,8 +118,18 @@ fn run(shared: Arc<Shared>) {
         let now = Instant::now();
         let lead_seconds = settings.lead_ms.max(0.0) as f64 / 1000.0;
         let active = running && !paused && lmb && !ours;
+        let (frame_w, frame_h, frame_origin) = {
+            let stats = shared.stats.lock().unwrap();
+            (stats.frame_size.0, stats.frame_size.1, stats.frame_origin)
+        };
+        let (cx, cy) = aim_center(&settings, frame_w, frame_h, frame_origin);
         let candidate = if active {
-            pick_target(&shared, &settings, state.predicted(now, lead_seconds))
+            pick_target(
+                &shared,
+                &settings,
+                state.predicted(now, lead_seconds),
+                (cx, cy),
+            )
         } else {
             None
         };
@@ -167,12 +177,6 @@ fn run(shared: Arc<Shared>) {
             .as_ref()
             .map(|(x, y, _, _)| (*x, *y))
             .unwrap_or((0.0, 0.0));
-
-        let (frame_w, frame_h) = {
-            let stats = shared.stats.lock().unwrap();
-            stats.frame_size
-        };
-        let (cx, cy) = (frame_w as f64 / 2.0, frame_h as f64 / 2.0);
 
         if !active {
             state.lose_target();
@@ -338,22 +342,16 @@ fn pick_target(
     shared: &Shared,
     settings: &Settings,
     reference: Option<(f64, f64)>,
+    center: (f64, f64),
 ) -> Option<(f32, f32, usize, Instant)> {
     let detections = shared.detections.lock().unwrap();
     let set = detections.as_ref()?;
     if set.published.elapsed() > Duration::from_millis(250) {
         return None;
     }
-    let (frame_w, frame_h) = {
-        let stats = shared.stats.lock().unwrap();
-        stats.frame_size
-    };
-    if frame_w == 0 || frame_h == 0 {
-        return None;
-    }
 
-    let cx = frame_w as f32 / 2.0;
-    let cy = frame_h as f32 / 2.0;
+    let cx = center.0 as f32;
+    let cy = center.1 as f32;
     // A circle, not an ellipse: pixels are square, so an equal pixel
     // distance is an equal angular distance. Scaling each axis by its own
     // half-size made the horizontal reach 1.78x the vertical on 16:9.
@@ -509,6 +507,24 @@ impl AimState {
         self.track = None;
         self.last_published = None;
     }
+}
+
+/// Centre used by aiming and drawing: the game window's client centre when a
+/// window is selected, otherwise the centre of the captured monitor.
+pub(crate) fn aim_center(
+    settings: &Settings,
+    frame_w: u32,
+    frame_h: u32,
+    origin: (i32, i32),
+) -> (f64, f64) {
+    if frame_w > 0 && frame_h > 0 && !settings.game_window.is_empty() {
+        if let Some((x, y)) = crate::game_window::client_center(&settings.game_window) {
+            let lx = (x - origin.0).clamp(0, frame_w as i32) as f64;
+            let ly = (y - origin.1).clamp(0, frame_h as i32) as f64;
+            return (lx, ly);
+        }
+    }
+    (frame_w as f64 / 2.0, frame_h as f64 / 2.0)
 }
 
 /// Measures the game's mouse sensitivity: each detection sends a fixed burst

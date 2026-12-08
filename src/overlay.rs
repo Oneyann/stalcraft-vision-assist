@@ -181,7 +181,8 @@ fn run(shared: Arc<Shared>) {
                         }
                     }
                 }
-                draw_fov(buffer, w, h, settings.fov_percent);
+                let (acx, acy) = crate::aim::aim_center(&settings, w as u32, h as u32, (x, y));
+                draw_fov(buffer, w, h, settings.fov_percent, acx as f32, acy as f32);
                 if let Some((tx, ty)) = stats.target {
                     if stats.frame_size.0 > 0 && stats.frame_size.1 > 0 {
                         let sx = w as f32 / stats.frame_size.0 as f32;
@@ -259,11 +260,16 @@ fn draw_detection(
     }
 }
 
-fn draw_fov(buffer: &mut [u8], width: usize, height: usize, fov_percent: f32) {
+fn draw_fov(
+    buffer: &mut [u8],
+    width: usize,
+    height: usize,
+    fov_percent: f32,
+    cx: f32,
+    cy: f32,
+) {
     let fov = (fov_percent / 100.0).max(0.01);
-    let cx = width as f32 / 2.0;
-    let cy = height as f32 / 2.0;
-    let radius = cx.min(cy) * fov;
+    let radius = width.min(height) as f32 / 2.0 * fov;
     draw_ellipse(buffer, width, height, cx, cy, radius, radius, FOV_COLOR);
     draw_line(buffer, width, height, cx as i32 - 8, cy as i32, cx as i32 + 8, cy as i32, FOV_COLOR);
     draw_line(buffer, width, height, cx as i32, cy as i32 - 8, cx as i32, cy as i32 + 8, FOV_COLOR);

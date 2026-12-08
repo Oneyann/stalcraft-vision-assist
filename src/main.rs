@@ -3,6 +3,7 @@
 mod aim;
 mod capture;
 mod detector;
+mod game_window;
 mod macros;
 mod overlay;
 mod shared;
@@ -33,6 +34,7 @@ struct App {
     texture: Option<egui::TextureHandle>,
     monitors: Vec<MonitorEntry>,
     monitor_error: String,
+    windows: Vec<String>,
 }
 
 struct MonitorEntry {
@@ -59,8 +61,10 @@ impl App {
             texture: None,
             monitors: Vec::new(),
             monitor_error: String::new(),
+            windows: Vec::new(),
         };
         app.refresh_monitors();
+        app.windows = game_window::list_windows();
         app
     }
 
@@ -236,6 +240,39 @@ impl App {
             if !self.monitor_error.is_empty() {
                 ui.colored_label(egui::Color32::from_rgb(255, 100, 100), &self.monitor_error);
             }
+            ui.horizontal(|ui| {
+                ui.label("Центр прицела:");
+                egui::ComboBox::from_id_salt("game_window")
+                    .selected_text(if self.settings.game_window.is_empty() {
+                        "центр монитора".to_string()
+                    } else {
+                        self.settings.game_window.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.settings.game_window,
+                            String::new(),
+                            "центр монитора",
+                        );
+                        for title in &self.windows {
+                            ui.selectable_value(
+                                &mut self.settings.game_window,
+                                title.clone(),
+                                title,
+                            );
+                        }
+                    });
+                if ui.button("⟳").clicked() {
+                    self.windows = game_window::list_windows();
+                }
+            });
+            ui.label(
+                egui::RichText::new(
+                    "Выбери окно игры, если игра в оконном режиме: перекрестие берётся из центра её клиентской области.",
+                )
+                .small()
+                .color(egui::Color32::GRAY),
+            );
             ui.add(egui::Slider::new(&mut self.settings.capture_fps, 5..=240).text("FPS захвата"));
             ui.checkbox(&mut self.settings.overlay_enabled, "Оверлей поверх экрана (отладка)");
             ui.checkbox(
@@ -509,15 +546,24 @@ impl App {
             }
         }
 
+        // Same centre as the aim loop: game window client area, or monitor.
+        let (fcx, fcy) = {
+            let stats = self.shared.stats.lock().unwrap();
+            aim::aim_center(
+                &self.settings,
+                stats.frame_size.0,
+                stats.frame_size.1,
+                stats.frame_origin,
+            )
+        };
+        let center = rect.min + egui::vec2(fcx as f32 * sx, fcy as f32 * sy);
         let fov = (self.settings.fov_percent / 100.0).max(0.01);
         let radius = rect.width().min(rect.height()) / 2.0 * fov;
         painter.add(egui::Shape::ellipse_stroke(
-            rect.center(),
+            center,
             egui::vec2(radius, radius),
             egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 255, 130)),
         ));
-
-        let center = rect.center();
         let cross = egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 255, 130));
         painter.line_segment(
             [center - egui::vec2(8.0, 0.0), center + egui::vec2(8.0, 0.0)],

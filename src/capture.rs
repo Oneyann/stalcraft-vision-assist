@@ -58,9 +58,14 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
                 frames += 1;
                 if fps_window.elapsed() >= Duration::from_secs(1) {
                     let fps = frames as f32 / fps_window.elapsed().as_secs_f32();
+                    let (mx, my) = (
+                        monitors[index].x().unwrap_or(0),
+                        monitors[index].y().unwrap_or(0),
+                    );
                     shared.set_stats(|s| {
                         s.capture_fps = fps;
                         s.frame_size = (width, height);
+                        s.frame_origin = (mx, my);
                         s.capture_error.clear();
                     });
                     frames = 0;

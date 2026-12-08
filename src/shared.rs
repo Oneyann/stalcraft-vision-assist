@@ -95,6 +95,7 @@ pub struct Settings {
     pub body_y_offset: f32, // fraction of the box height
     pub fov_percent: f32,    // circle radius as % of the smaller screen half-size
     pub aim_in_active_window: bool, // test mode: aim while our own window is focused
+    pub game_window: String, // window title substring; empty = monitor centre
 
     // Movement
     pub aim_speed: f32,         // fraction of the pixel error corrected per frame
@@ -146,6 +147,7 @@ impl Default for Settings {
             body_y_offset: 0.0,
             fov_percent: 35.0,
             aim_in_active_window: false,
+            game_window: String::new(),
             aim_speed: 0.2,
             sens_px_per_count: 0.0,
             deadzone_px: 16.0,
@@ -176,6 +178,7 @@ pub struct Stats {
     pub aim_status: String,
     pub target: Option<(f32, f32)>,
     pub frame_size: (u32, u32),
+    pub frame_origin: (i32, i32), // monitor top-left in screen coordinates
     pub capture_error: String,
     // Diagnostic values for the live interface and the CSV trace.
     pub aim_error: (f32, f32),
