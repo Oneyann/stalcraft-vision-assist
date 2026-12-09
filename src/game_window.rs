@@ -12,9 +12,41 @@ static CACHE: Mutex<Option<(String, Instant, Option<(i32, i32)>)>> = Mutex::new(
 /// Same caching for the client rectangle used by the capture thread.
 static RECT_CACHE: Mutex<Option<(String, Instant, Option<(i32, i32, u32, u32)>)>> =
     Mutex::new(None);
+/// Foreground check, cached briefly: the aim loop asks every millisecond.
+static FG_CACHE: Mutex<Option<(String, Instant, bool)>> = Mutex::new(None);
+
+/// True when the foreground window's title contains `needle`
+/// (case-insensitive). An empty needle always matches.
+pub fn foreground_matches(needle: &str) -> bool {
+    if needle.trim().is_empty() {
+        return true;
+    }
+    {
+        let cache = FG_CACHE.lock().unwrap();
+        if let Some((key, at, value)) = cache.as_ref() {
+            if key == needle && at.elapsed() < Duration::from_millis(50) {
+                return *value;
+            }
+        }
+    }
+    let value = unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            false
+        } else {
+            match window_title(hwnd) {
+                Some(title) => title.to_lowercase().contains(&needle.to_lowercase()),
+                None => false,
+            }
+        }
+    };
+    *FG_CACHE.lock().unwrap() = Some((needle.to_string(), Instant::now(), value));
+    value
+}
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+    EnumWindows, GetClientRect, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+    IsWindowVisible,
 };
 
 /// Visible top-level windows with a non-empty title, excluding our own UI.

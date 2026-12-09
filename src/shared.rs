@@ -258,10 +258,10 @@ impl Settings {
 
     pub fn apply_text(&mut self, text: &str) {
         fn f32_of(value: &str) -> Option<f32> {
-            value.trim().parse().ok()
+            value.trim().parse::<f32>().ok().filter(|v| v.is_finite())
         }
         fn f64_of(value: &str) -> Option<f64> {
-            value.trim().parse().ok()
+            value.trim().parse::<f64>().ok().filter(|v| v.is_finite())
         }
         fn usize_of(value: &str) -> Option<usize> {
             value.trim().parse().ok()
@@ -273,7 +273,10 @@ impl Settings {
             value.trim().parse().ok()
         }
         fn bool_of(value: &str) -> bool {
-            matches!(value.trim(), "1" | "true")
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
         }
         for line in text.lines() {
             let line = line.trim();
@@ -284,7 +287,7 @@ impl Settings {
                 continue;
             };
             match key {
-                "model_path" => self.model_path = value.to_string(),
+                "model_path" => self.model_path = value.trim().to_string(),
                 "use_gpu" => self.use_gpu = bool_of(value),
                 "monitor_index" => self.monitor_index = usize_of(value).unwrap_or(self.monitor_index),
                 "detection_size" => self.detection_size = u32_of(value).unwrap_or(self.detection_size),
@@ -292,7 +295,7 @@ impl Settings {
                 "lead_ms" => self.lead_ms = f32_of(value).unwrap_or(self.lead_ms),
                 "overlay_enabled" => self.overlay_enabled = bool_of(value),
                 "collect_enabled" => self.collect_enabled = bool_of(value),
-                "collect_dir" => self.collect_dir = value.to_string(),
+                "collect_dir" => self.collect_dir = value.trim().to_string(),
                 "confidence" => self.confidence = f32_of(value).unwrap_or(self.confidence),
                 "nms" => self.nms = f32_of(value).unwrap_or(self.nms),
                 "max_detections" => self.max_detections = usize_of(value).unwrap_or(self.max_detections),
@@ -311,7 +314,7 @@ impl Settings {
                 "fov_percent" => self.fov_percent = f32_of(value).unwrap_or(self.fov_percent),
                 "aim_in_active_window" => self.aim_in_active_window = bool_of(value),
                 "trigger_button" => self.trigger_button = u8_of(value).unwrap_or(self.trigger_button),
-                "game_window" => self.game_window = value.to_string(),
+                "game_window" => self.game_window = value.trim().to_string(),
                 "aim_speed" => self.aim_speed = f32_of(value).unwrap_or(self.aim_speed),
                 "sens_x_px_per_count" => self.sens_x_px_per_count = f32_of(value).unwrap_or(self.sens_x_px_per_count),
                 "sens_y_px_per_count" => self.sens_y_px_per_count = f32_of(value).unwrap_or(self.sens_y_px_per_count),
@@ -324,7 +327,7 @@ impl Settings {
                 "wind_w" => self.wind_w = f64_of(value).unwrap_or(self.wind_w),
                 "wind_m" => self.wind_m = f64_of(value).unwrap_or(self.wind_m),
                 "wind_d" => self.wind_d = f64_of(value).unwrap_or(self.wind_d),
-                "macro_dir" => self.macro_dir = value.to_string(),
+                "macro_dir" => self.macro_dir = value.trim().to_string(),
                 "macro_loop" => self.macro_loop = bool_of(value),
                 "macro_speed" => self.macro_speed = f32_of(value).unwrap_or(self.macro_speed),
                 _ => {}

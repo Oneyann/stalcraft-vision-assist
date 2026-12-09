@@ -47,6 +47,9 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
             loaded_path = settings.model_path.clone();
             loaded_generation = generation;
             model = None;
+            // Class indices of another model mean something else.
+            history.clear();
+            class_noise.clear();
             if loaded_path.trim().is_empty() {
                 *shared.model.lock().unwrap() = ModelStatus::Empty;
             } else {
@@ -175,6 +178,9 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
     }
 }
 
+/// Downsampling factor of the grey patch: one patch row is this many screen pixels.
+const PATCH_STEP: usize = 4;
+
 /// One low-resolution grey patch of the scene, used to estimate how far the
 /// picture moved between two frames.
 struct GrayPatch {
@@ -236,7 +242,8 @@ fn measure_recoil_frame(
         // Ignore stale or skipped frames: they are not one recoil step.
         if (0.005..0.2).contains(&dt) {
             if let Some(dy) = estimate_dy(&prev, &current) {
-                m.total_px += dy as f64;
+                // dy is in patch rows; one row is PATCH_STEP screen pixels.
+                m.total_px += dy as f64 * PATCH_STEP as f64;
                 m.total_s += dt;
             }
         }
@@ -266,7 +273,7 @@ fn gray_patch(
     if x1 <= x0 + 16 || y1 <= y0 + 16 {
         return None;
     }
-    let step = 4;
+    let step = PATCH_STEP;
     let pw = (x1 - x0) / step;
     let ph = (y1 - y0) / step;
     let mut data = Vec::with_capacity(pw * ph);
@@ -335,12 +342,13 @@ fn estimate_dy(prev: &GrayPatch, cur: &GrayPatch) -> Option<i32> {
         }
         dy += 2;
     }
-    let (best_cost, best_dy) = best?;
-    // Refine around the coarse winner.
+    let (mut best_cost, mut best_dy) = best?;
+    // Refine around the coarse winner, keeping the best of both neighbours.
     for candidate in [best_dy - 1, best_dy + 1] {
         if let Some(c) = cost(candidate) {
             if c < best_cost {
-                return Some(candidate);
+                best_cost = c;
+                best_dy = candidate;
             }
         }
     }
@@ -548,21 +556,30 @@ fn temporal_filter(
             (px - cx).hypot(py - cy) < MATCH_DIST
         });
         let entry = noise.entry(d.class).or_insert(0.0);
-        *entry += 0.1 * ((if persistent { 0.0 } else { 1.0 }) - *entry);
+        *entry += 0.05 * ((if persistent { 0.0 } else { 1.0 }) - *entry);
         let level = (*entry).clamp(0.0, 1.0);
         // The preferred class (usually the head) is small and flickers by
         // nature: making it harder to acquire than the body means aim always
         // falls back to the body box.
         let priority = settings.prefer_head && d.class == settings.head_class;
+        // The adaptation only nudges the threshold: a real class that
+        // flickers must never be locked out permanently.
         let threshold = if persistent {
-            settings.confidence + 0.1 * level
+            settings.confidence + 0.05 * level
         } else if priority {
             settings.confidence
         } else {
-            settings.confidence + settings.temporal_new_conf_boost + 0.2 * level
+            settings.confidence + settings.temporal_new_conf_boost + 0.05 * level
         };
         if d.confidence > threshold {
             keep.push(*d);
+        }
+    }
+    // A class that is absent decays back to zero: the estimate describes the
+    // current scene, not everything ever seen.
+    for (class, level) in noise.iter_mut() {
+        if !detections.iter().any(|d| d.class == *class) {
+            *level *= 0.8;
         }
     }
     *detections = keep;
@@ -591,14 +608,22 @@ fn save_sample(dir: &str, rgba: &[u8], w: u32, h: u32, items: &[Detection]) -> R
     .map_err(|e| format!("png: {e}"))?;
     let mut text = String::new();
     for d in items {
-        let (cx, cy) = d.center();
+        // Ultralytics rejects labels outside [0, 1]: clip to the frame and
+        // drop boxes that collapse.
+        let x1 = d.x.clamp(0.0, w as f32);
+        let y1 = d.y.clamp(0.0, h as f32);
+        let x2 = (d.x + d.w).clamp(0.0, w as f32);
+        let y2 = (d.y + d.h).clamp(0.0, h as f32);
+        if x2 - x1 < 2.0 || y2 - y1 < 2.0 {
+            continue;
+        }
         text.push_str(&format!(
             "{} {:.6} {:.6} {:.6} {:.6}\n",
             d.class,
-            cx / w as f32,
-            cy / h as f32,
-            d.w / w as f32,
-            d.h / h as f32
+            ((x1 + x2) * 0.5) / w as f32,
+            ((y1 + y2) * 0.5) / h as f32,
+            (x2 - x1) / w as f32,
+            (y2 - y1) / h as f32
         ));
     }
     std::fs::write(labels.join(format!("{name}.txt")), text).map_err(|e| format!("label: {e}"))?;
@@ -812,7 +837,15 @@ fn push_cxcywh(
     class: usize,
     threshold: f32,
 ) {
-    if !confidence.is_finite() || confidence <= threshold || w <= 0.0 || h <= 0.0 {
+    if !confidence.is_finite()
+        || confidence <= threshold
+        || !cx.is_finite()
+        || !cy.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
         return;
     }
     out.push(Detection {
@@ -835,7 +868,15 @@ fn push_xyxy(
     class: usize,
     threshold: f32,
 ) {
-    if !confidence.is_finite() || confidence <= threshold || x2 <= x1 || y2 <= y1 {
+    if !confidence.is_finite()
+        || confidence <= threshold
+        || !x1.is_finite()
+        || !y1.is_finite()
+        || !x2.is_finite()
+        || !y2.is_finite()
+        || x2 <= x1
+        || y2 <= y1
+    {
         return;
     }
     out.push(Detection {

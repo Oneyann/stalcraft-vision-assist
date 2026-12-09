@@ -72,14 +72,23 @@ fn run(shared: Arc<Shared>, latest: Arc<Latest<RawFrame>>) {
                 let rgba = image.into_raw();
 
                 frames += 1;
-                if fps_window.elapsed() >= Duration::from_secs(1) {
-                    let fps = frames as f32 / fps_window.elapsed().as_secs_f32();
-                    shared.set_stats(|s| {
+                // Geometry changes with the game window, so it is published
+                // with every frame; the fps figure only once per second.
+                let fps_update = fps_window.elapsed() >= Duration::from_secs(1);
+                let fps = if fps_update {
+                    frames as f32 / fps_window.elapsed().as_secs_f32()
+                } else {
+                    0.0
+                };
+                shared.set_stats(|s| {
+                    if fps_update {
                         s.capture_fps = fps;
-                        s.frame_size = (width, height);
-                        s.frame_origin = (mx + rx as i32, my + ry as i32);
-                        s.capture_error.clear();
-                    });
+                    }
+                    s.frame_size = (width, height);
+                    s.frame_origin = (mx + rx as i32, my + ry as i32);
+                    s.capture_error.clear();
+                });
+                if fps_update {
                     frames = 0;
                     fps_window = Instant::now();
                 }

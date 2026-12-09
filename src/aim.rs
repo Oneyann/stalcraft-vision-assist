@@ -69,6 +69,7 @@ fn run(shared: Arc<Shared>) {
     // over, and the time of the previous tick for dt.
     let mut recoil_started: Option<Instant> = None;
     let mut recoil_accum = 0.0f64;
+    let mut recoil_profile_seen: usize = usize::MAX;
     let mut last_tick = Instant::now();
     let mut measure_wait: Option<Instant> = None;
 
@@ -137,22 +138,29 @@ fn run(shared: Arc<Shared>) {
         // The shot is always LMB; the aim trigger is configurable.
         let trigger = trigger_down(settings.trigger_button);
         let ours = foreground_is_ours() && !settings.aim_in_active_window;
+        // Never inject input while another application has focus: the game
+        // window must be the one in front (when it is configured).
+        let in_game = crate::game_window::foreground_matches(&settings.game_window);
 
         let now = Instant::now();
         let lead_seconds = settings.lead_ms.max(0.0) as f64 / 1000.0;
-        let active = running && !paused && trigger && !ours;
-        let active_firing = running && !paused && firing && !ours;
+        let active = running && !paused && trigger && !ours && in_game;
+        let active_firing = running && !paused && firing && !ours && in_game;
         let (frame_w, frame_h, frame_origin) = {
             let stats = shared.stats.lock().unwrap();
             (stats.frame_size.0, stats.frame_size.1, stats.frame_origin)
         };
         let (cx, cy) = aim_center(&settings, frame_w, frame_h, frame_origin);
-        let candidate = if active {
+        let calibrating_now = shared.calibrating.load(Ordering::Relaxed);
+        // Calibration must not require the aim trigger: with LMB as trigger it
+        // would run while shooting, and recoil would pollute the measurement.
+        let candidate = if active || calibrating_now {
             pick_target(
                 &shared,
                 &settings,
                 state.predicted(now, lead_seconds),
                 (cx, cy),
+                (frame_w, frame_h),
             )
         } else {
             None
@@ -160,11 +168,11 @@ fn run(shared: Arc<Shared>) {
         // Sensitivity calibration: send a known burst of counts, measure how
         // far the target box moved, and store px per count in the settings.
         // This is the one number the aim loop can never guess reliably.
-        if shared.calibrating.load(Ordering::Relaxed) {
+        if calibrating_now {
             let c = calib.get_or_insert_with(Calib::new);
-            if running && !paused && !ours {
-                if let Some((x, y, _, published)) = candidate {
-                    c.on_detection(x, y, published);
+            if running && !paused && !ours && in_game {
+                if let Some((x, y, class, published)) = candidate {
+                    c.on_detection(x, y, class, published);
                 }
             }
             if c.is_done() {
@@ -187,7 +195,7 @@ fn run(shared: Arc<Shared>) {
                 calib = None;
                 state.lose_target();
             } else {
-                set_aim_status(&shared, "калибровка… (наведи на игрока)");
+                set_aim_status(&shared, "калибровка… (наведи на игрока, не стреляй)");
             }
             std::thread::sleep(Duration::from_millis(1));
             continue;
@@ -206,7 +214,7 @@ fn run(shared: Arc<Shared>) {
             state.lose_target();
         }
         if let Some((x, y, class, published)) = candidate {
-            state.on_candidate(x, y, class, published, now);
+            state.on_candidate(x, y, class, published);
         }
 
         let point = if frame_w > 0 && frame_h > 0 {
@@ -267,6 +275,8 @@ fn run(shared: Arc<Shared>) {
             "кнопка наведения не нажата"
         } else if ours {
             "окно программы активно"
+        } else if !in_game {
+            "окно игры не активно"
         } else if point.is_some() {
             "наведение"
         } else {
@@ -368,11 +378,18 @@ fn run(shared: Arc<Shared>) {
         last_tick = now;
         // Runs whenever the shot is held, also with a visible target: the
         // pull is counted into `sent`, so the aim loop subtracts it instead
-        // of fighting it.
+        // of fighting it. At most one count per tick, ramped.
+        let profile_index = shared.active_profile.load(Ordering::Relaxed);
+        if profile_index != recoil_profile_seen {
+            // A new weapon: restart the ramp.
+            recoil_profile_seen = profile_index;
+            recoil_started = None;
+            recoil_accum = 0.0;
+        }
         let recoil_profile = if active_firing && settings.anti_recoil_enabled {
             settings
                 .recoil_profiles
-                .get(shared.active_profile.load(Ordering::Relaxed))
+                .get(profile_index)
                 .or_else(|| settings.recoil_profiles.first())
         } else {
             None
@@ -387,11 +404,13 @@ fn run(shared: Arc<Shared>) {
             };
             let pull = (profile.pull as f64 * profile.strength as f64).clamp(0.0, 600.0);
             recoil_accum += pull * ramp * dt;
-            let step = recoil_accum.trunc().clamp(-2.0, 2.0);
+            let step = recoil_accum.trunc().clamp(-1.0, 1.0);
             if step != 0.0 {
-                recoil_accum -= step;
                 if send_move(0, step as i32) {
+                    recoil_accum -= step;
                     state.sent.1 += step;
+                } else {
+                    recoil_accum = 0.0;
                 }
             }
         } else {
@@ -408,6 +427,7 @@ fn pick_target(
     settings: &Settings,
     reference: Option<(f64, f64)>,
     center: (f64, f64),
+    frame: (u32, u32),
 ) -> Option<(f32, f32, usize, Instant)> {
     let detections = shared.detections.lock().unwrap();
     let set = detections.as_ref()?;
@@ -415,13 +435,20 @@ fn pick_target(
         return None;
     }
 
+    if frame.0 == 0 || frame.1 == 0 {
+        return None;
+    }
     let cx = center.0 as f32;
     let cy = center.1 as f32;
     // A circle, not an ellipse: pixels are square, so an equal pixel
-    // distance is an equal angular distance. Scaling each axis by its own
-    // half-size made the horizontal reach 1.78x the vertical on 16:9.
+    // distance is an equal angular distance. The radius comes from the frame,
+    // exactly like the overlay draws it, not from the (possibly off-centre)
+    // aim point.
     let fov = (settings.fov_percent / 100.0).max(0.01);
-    let radius = cx.min(cy) * fov;
+    let radius = frame.0.min(frame.1) as f32 / 2.0 * fov;
+    if radius <= 0.0 {
+        return None;
+    }
     let rx = radius;
     let ry = radius;
 
@@ -557,15 +584,20 @@ impl AimState {
             .map(|track| track.predict(lead_seconds))
     }
 
-    fn on_candidate(&mut self, x: f32, y: f32, class: usize, published: Instant, now: Instant) {
-        if self.last_published != Some(published) {
-            self.last_published = Some(published);
-            // A fresh detection starts a new movement budget.
-            self.sent = (0.0, 0.0);
+    fn on_candidate(&mut self, x: f32, y: f32, class: usize, published: Instant) {
+        // The aim loop runs at 1 kHz but a detection arrives every 30-50 ms:
+        // integrate each detection exactly once. Updating the track on every
+        // tick inflated the velocity estimate (dt of 1 ms) and kept the
+        // track alive forever because last_seen was refreshed each tick.
+        if self.last_published == Some(published) {
+            return;
         }
+        self.last_published = Some(published);
+        // A fresh detection starts a new movement budget.
+        self.sent = (0.0, 0.0);
         match &mut self.track {
-            Some(track) if track.class == class => track.update(x, y, now),
-            _ => self.track = Some(Track::new(x, y, class, now)),
+            Some(track) if track.class == class => track.update(x, y, published),
+            _ => self.track = Some(Track::new(x, y, class, published)),
         }
     }
 
@@ -599,7 +631,7 @@ pub(crate) fn aim_center(
 /// Bursts alternate direction so the target stays inside the FOV.
 struct Calib {
     started: Instant,
-    last: Option<(Instant, f32, f32)>, // published, raw x, raw y
+    last: Option<(Instant, f32, f32, usize)>, // published, raw x, raw y, class
     sent: (f64, f64),
     axis_y: bool, // which axis the next burst uses
     direction: f64,
@@ -634,15 +666,20 @@ impl Calib {
         }
     }
 
-    fn on_detection(&mut self, x: f32, y: f32, published: Instant) {
+    fn on_detection(&mut self, x: f32, y: f32, class: usize, published: Instant) {
         if self.last.map(|l| l.0) == Some(published) {
             return;
         }
-        if let Some((_, px, py)) = self.last {
-            Self::record(&mut self.samples_x, self.sent.0, x as f64 - px as f64);
-            Self::record(&mut self.samples_y, self.sent.1, y as f64 - py as f64);
+        if let Some((at, px, py, pclass)) = self.last {
+            // Only adjacent detections of the same class: a gap or a switch
+            // from head to body would look like camera movement.
+            let adjacent = published.duration_since(at) < Duration::from_millis(150);
+            if adjacent && pclass == class {
+                Self::record(&mut self.samples_x, self.sent.0, x as f64 - px as f64);
+                Self::record(&mut self.samples_y, self.sent.1, y as f64 - py as f64);
+            }
         }
-        self.last = Some((published, x, y));
+        self.last = Some((published, x, y, class));
         self.sent = (0.0, 0.0);
         self.direction = -self.direction;
         self.axis_y = !self.axis_y;

@@ -11,6 +11,7 @@ is exported to ONNX with a dynamic input size.
 
 import argparse
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -28,6 +29,7 @@ def link_or_copy(src: Path, dst: Path) -> None:
 
 def add_split(src_root: Path, dst_root: Path, split: str) -> int:
     count = 0
+    missing = 0
     img_dir = src_root / split / "images"
     if not img_dir.is_dir():
         return 0
@@ -38,8 +40,49 @@ def add_split(src_root: Path, dst_root: Path, split: str) -> int:
         lbl = src_root / split / "labels" / (img.stem + ".txt")
         if lbl.exists():
             link_or_copy(lbl, dst_root / "labels" / split / lbl.name)
+        else:
+            # A lost label would silently teach "nothing is here".
+            missing += 1
+            print(f"warning: no label for {img.name}, skipped")
+            (dst_root / "images" / split / img.name).unlink(missing_ok=True)
+            continue
         count += 1
+    if missing:
+        print(f"{split}: {missing} images without labels were skipped")
     return count
+
+
+def read_names(data_yaml: Path) -> dict[int, str]:
+    """Parse the `names:` mapping of an Ultralytics data.yaml."""
+    names: dict[int, str] = {}
+    inside = False
+    for line in data_yaml.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.strip().startswith("names:"):
+            inside = True
+            continue
+        if inside:
+            match = re.match(r"\s*(\d+)\s*:\s*(.+)", line)
+            if match:
+                names[int(match.group(1))] = match.group(2).strip().strip("'\"")
+            elif line and not line.startswith((" ", "\t")):
+                break
+    return names
+
+
+def split_off_validation(dst_root: Path, fraction: float = 0.1) -> int:
+    """Move a slice of the training images into `valid`."""
+    train_imgs = sorted((dst_root / "images" / "train").iterdir())
+    moved = 0
+    for img in train_imgs[: max(1, int(len(train_imgs) * fraction))]:
+        for kind in ("images", "labels"):
+            src = dst_root / kind / "train" / img.name
+            if kind == "labels":
+                src = src.with_suffix(".txt")
+            dst = dst_root / kind / "valid" / src.name
+            if src.exists():
+                src.replace(dst)
+        moved += 1
+    return moved
 
 
 def add_captures(captures: Path, dst_root: Path) -> int:
@@ -81,6 +124,10 @@ def main() -> None:
     args = ap.parse_args()
 
     work = Path(args.out + "_dataset").resolve()
+    # Rebuild from scratch: stale hardlinks from an earlier run would keep
+    # deleted frames and old labels in the dataset.
+    if work.exists():
+        shutil.rmtree(work)
     for split in ("train", "valid"):
         (work / "images" / split).mkdir(parents=True, exist_ok=True)
         (work / "labels" / split).mkdir(parents=True, exist_ok=True)
@@ -97,10 +144,21 @@ def main() -> None:
         added_val = add_split(original, work, "valid")
         print(f"original frames: train={added_train}, valid={added_val}")
 
+    valid_count = len(list((work / "images" / "valid").iterdir()))
+    if valid_count == 0:
+        moved = split_off_validation(work)
+        print(f"valid was empty: moved {moved} frames from train for validation")
+
+    names = {}
+    if not args.no_original:
+        names = read_names(Path(args.original) / "data.yaml")
+    if not names:
+        names = {0: "0", 1: "1"}
+    names_text = "".join(f"  {index}: '{name}'\n" for index, name in sorted(names.items()))
     yaml_path = work / "data.yaml"
     yaml_path.write_text(
         f"path: {work.as_posix()}\ntrain: images/train\nval: images/valid\n"
-        "names:\n  0: '0'\n  1: '1'\n",
+        f"names:\n{names_text}",
         encoding="utf-8",
     )
 

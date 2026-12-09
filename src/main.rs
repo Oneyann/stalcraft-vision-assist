@@ -38,6 +38,7 @@ struct App {
     windows: Vec<String>,
     recoil_note: String,
     last_config: String,
+    pending_config: Option<(std::time::Instant, String)>,
 }
 
 struct MonitorEntry {
@@ -67,18 +68,30 @@ impl App {
             windows: Vec::new(),
             recoil_note: String::new(),
             last_config: String::new(),
+            pending_config: None,
         };
         app.refresh_monitors();
         app.windows = game_window::list_windows();
         if let Some(list) = load_recoil_profiles() {
             app.settings.recoil_profiles = list;
         }
+        let mut config_had_window_key = false;
         if let Ok(text) = std::fs::read_to_string(config_path()) {
+            config_had_window_key = text.lines().any(|line| {
+                line.split_once('=')
+                    .map(|(key, _)| key.trim() == "game_window")
+                    .unwrap_or(false)
+            });
             app.settings.apply_text(&text);
         }
+        app.settings.monitor_index = app
+            .settings
+            .monitor_index
+            .min(app.monitors.len().saturating_sub(1));
         // Windowed games put their crosshair at the client centre, not at the
-        // monitor centre: pick the game window automatically if it is listed.
-        if app.settings.game_window.is_empty() {
+        // monitor centre: pick the game window automatically, but only while
+        // the user has never made a choice (an empty saved value is a choice).
+        if !config_had_window_key && app.settings.game_window.is_empty() {
             if let Some(title) = app
                 .windows
                 .iter()
@@ -188,6 +201,11 @@ impl App {
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
+        // Worker results and macro options must work even when the related
+        // section is collapsed: egui does not run the body of a closed section.
+        self.drain_worker_results();
+        macros::set_dir(&self.settings.macro_dir);
+        macros::set_options(self.settings.macro_loop, self.settings.macro_speed);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(4.0);
             egui::CollapsingHeader::new("Модель")
@@ -314,6 +332,11 @@ impl App {
                 ui.checkbox(
                     &mut self.settings.collect_enabled,
                     "Собирать спорные кадры для дообучения",
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.collect_dir)
+                        .hint_text("папка датасета")
+                        .desired_width(f32::INFINITY),
                 );
                 ui.label(
                     egui::RichText::new(format!(
@@ -462,29 +485,6 @@ impl App {
                     .active_profile
                     .load(Ordering::Relaxed)
                     .min(self.settings.recoil_profiles.len().saturating_sub(1));
-                // Measurement result from the detector: convert px/s into counts
-                // with the calibrated sensitivity and store it in this profile.
-                if let Some(px) = self.shared.stats.lock().unwrap().recoil_measured_px.take() {
-                    // Recoil is vertical, so it uses the vertical sensitivity.
-                    let sens = self.settings.sens_y_px_per_count;
-                    if sens > 0.005 {
-                        let counts = (px / sens).clamp(0.0, 300.0);
-                        if let Some(profile) = self.settings.recoil_profiles.get_mut(selected) {
-                            profile.pull = counts;
-                        }
-                        self.settings.anti_recoil_enabled = true;
-                        self.recoil_note = if px < 5.0 {
-                            "отдача почти не обнаружена: держи огонь всё время замера и не двигай мышь".to_string()
-                        } else {
-                            format!("отдача ≈ {px:.0} px/с = {counts:.0} счётчиков/с — профиль обновлён")
-                        };
-                        save_recoil_profiles(&self.settings.recoil_profiles);
-                    } else {
-                        self.recoil_note = format!(
-                            "отдача ≈ {px:.0} px/с. Сначала откалибруй чувствительность, чтобы перевести в счётчики."
-                        );
-                    }
-                }
                 let mut changed = false;
                 ui.horizontal(|ui| {
                     ui.label("Профиль:");
@@ -581,11 +581,6 @@ impl App {
             egui::CollapsingHeader::new("Калибровка чувствительности")
                 .default_open(false)
                 .show(ui, |ui| {
-                // Handoff from the aim thread: it measures, we store it here.
-                if let Some((mx, my)) = self.shared.stats.lock().unwrap().calibrated_sens.take() {
-                    self.settings.sens_x_px_per_count = mx;
-                    self.settings.sens_y_px_per_count = my;
-                }
                 ui.horizontal(|ui| {
                     let busy = self.shared.calibrating.load(Ordering::Relaxed);
                     if ui
@@ -634,6 +629,7 @@ impl App {
                     self.shared.active_profile.store(0, Ordering::Relaxed);
                 }
                 if ui.button("Открыть папку конфигов").clicked() {
+                    let _ = std::fs::create_dir_all(config_dir());
                     let _ = std::process::Command::new("explorer")
                         .arg(config_dir())
                         .spawn();
@@ -650,12 +646,46 @@ impl App {
         });
     }
 
+    /// Results produced by the worker threads. Taken outside the collapsible
+    /// sections so a closed section can never delay them.
+    fn drain_worker_results(&mut self) {
+        if let Some((mx, my)) = self.shared.stats.lock().unwrap().calibrated_sens.take() {
+            self.settings.sens_x_px_per_count = mx;
+            self.settings.sens_y_px_per_count = my;
+        }
+        if let Some(px) = self.shared.stats.lock().unwrap().recoil_measured_px.take() {
+            // Recoil is vertical, so it uses the vertical sensitivity.
+            let sens = self.settings.sens_y_px_per_count;
+            let index = self
+                .shared
+                .active_profile
+                .load(Ordering::Relaxed)
+                .min(self.settings.recoil_profiles.len().saturating_sub(1));
+            if sens > 0.005 {
+                let counts = (px / sens).clamp(0.0, 300.0);
+                if let Some(profile) = self.settings.recoil_profiles.get_mut(index) {
+                    profile.pull = counts;
+                }
+                self.settings.anti_recoil_enabled = true;
+                self.recoil_note = if px < 5.0 {
+                    "отдача почти не обнаружена: держи огонь всё время замера и не двигай мышь"
+                        .to_string()
+                } else {
+                    format!("отдача ≈ {px:.0} px/с = {counts:.0} счётчиков/с — профиль обновлён")
+                };
+                save_recoil_profiles(&self.settings.recoil_profiles);
+            } else {
+                self.recoil_note = format!(
+                    "отдача ≈ {px:.0} px/с. Сначала откалибруй чувствительность, чтобы перевести в счётчики."
+                );
+            }
+        }
+    }
+
     fn section_macros(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Макросы (запись и повтор)")
             .default_open(false)
             .show(ui, |ui| {
-                macros::set_dir(&self.settings.macro_dir);
-                macros::set_options(self.settings.macro_loop, self.settings.macro_speed);
                 ui.horizontal(|ui| {
                     let recording = macros::is_recording();
                     if ui
@@ -674,6 +704,11 @@ impl App {
                 if macros::is_recording() {
                     ui.label(format!("записано событий: {}", macros::event_count()));
                 }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.macro_dir)
+                        .hint_text("папка макросов")
+                        .desired_width(f32::INFINITY),
+                );
                 ui.checkbox(&mut self.settings.macro_loop, "Повторять по кругу");
                 ui.add(egui::Slider::new(&mut self.settings.macro_speed, 0.25..=2.0).text("Скорость"));
                 ui.label(
@@ -898,14 +933,22 @@ impl eframe::App for App {
 
         // Publish the interface's working copy to the worker threads.
         *self.shared.settings.write().unwrap() = self.settings.clone();
-        // Persist whenever something actually changed.
+        // Persist whenever something actually changed: debounced (sliders
+        // change every frame) and atomic (a crash mid-write must not leave a
+        // truncated config).
         let config = self.settings.to_text();
         if config != self.last_config {
-            if let Some(parent) = config_path().parent() {
-                let _ = std::fs::create_dir_all(parent);
+            self.pending_config = Some((std::time::Instant::now(), config));
+        }
+        if let Some((at, text)) = &self.pending_config {
+            if at.elapsed() >= Duration::from_millis(300) {
+                if save_config_atomic(text) {
+                    self.last_config = text.clone();
+                    self.pending_config = None;
+                } else {
+                    self.pending_config = Some((std::time::Instant::now(), text.clone()));
+                }
             }
-            let _ = std::fs::write(config_path(), &config);
-            self.last_config = config;
         }
 
         egui::Panel::top("top").show(ui, |ui| {
@@ -928,7 +971,23 @@ impl eframe::App for App {
 impl Drop for App {
     fn drop(&mut self) {
         self.shared.exit.store(true, Ordering::Relaxed);
+        macros::shutdown();
+        if let Some((_, text)) = self.pending_config.take() {
+            save_config_atomic(&text);
+        }
     }
+}
+
+fn save_config_atomic(text: &str) -> bool {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, text).is_err() {
+        return false;
+    }
+    std::fs::rename(&tmp, &path).is_ok()
 }
 
 fn profiles_path() -> std::path::PathBuf {

@@ -92,6 +92,11 @@ struct Timed {
 
 static RECORDING: AtomicBool = AtomicBool::new(false);
 static PLAYING: AtomicBool = AtomicBool::new(false);
+/// Generation of the current playback: bumped on every play/stop, so an old
+/// playback thread can never interfere with a new one.
+static PLAY_TOKEN: AtomicU64 = AtomicU64::new(0);
+static F6_DOWN: AtomicBool = AtomicBool::new(false);
+static F8_DOWN: AtomicBool = AtomicBool::new(false);
 static EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 static LOOPING: AtomicBool = AtomicBool::new(false);
 static SPEED_X100: AtomicU32 = AtomicU32::new(100);
@@ -193,14 +198,24 @@ fn stop_record() {
     if !RECORDING.swap(false, Ordering::Relaxed) {
         return;
     }
-    match save_events() {
+    // This can run inside the input hook: only take the events (a move) and
+    // let a worker thread write the file.
+    let list = std::mem::take(&mut *events().lock().unwrap());
+    std::thread::spawn(move || match save_events(&list) {
         Some(path) => set_status(&format!("сохранено: {}", path.display())),
         None => set_status("запись пуста"),
-    }
+    });
 }
 
-fn save_events() -> Option<PathBuf> {
-    let list = events().lock().unwrap().clone();
+/// Called when the program exits: never lose an ongoing recording.
+pub fn shutdown() {
+    if RECORDING.load(Ordering::Relaxed) {
+        stop_record();
+    }
+    stop_play();
+}
+
+fn save_events(list: &[Timed]) -> Option<PathBuf> {
     if list.is_empty() {
         return None;
     }
@@ -208,7 +223,7 @@ fn save_events() -> Option<PathBuf> {
     std::fs::create_dir_all(&root).ok()?;
     let path = root.join(format!("macro_{}.txt", now_ms()));
     let mut text = String::from("# sva macro v1\n");
-    for item in &list {
+    for item in list {
         match item.ev {
             Ev::Key { vk, down } => {
                 text.push_str(&format!("k {} {} {}\n", vk, down as u8, item.t))
@@ -264,7 +279,7 @@ pub fn play_file(path: &Path) {
         set_status("сначала останови запись");
         return;
     }
-    if PLAYING.swap(true, Ordering::Relaxed) {
+    if PLAYING.load(Ordering::Relaxed) {
         set_status("уже воспроизводится");
         return;
     }
@@ -296,46 +311,94 @@ pub fn play_file(path: &Path) {
         return;
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    set_status(&format!("воспроизведение: {name} (F8 - стоп)"));
-    std::thread::spawn(move || {
-        let speed = SPEED_X100.load(Ordering::Relaxed) as f64 / 100.0;
-        let looping = LOOPING.load(Ordering::Relaxed);
-        loop {
-            let start = Instant::now();
-            for item in &list {
-                if !PLAYING.load(Ordering::Relaxed) {
-                    break;
-                }
-                let due = Duration::from_millis((item.t as f64 / speed) as u64);
-                let elapsed = start.elapsed();
-                if due > elapsed {
-                    std::thread::sleep(due - elapsed);
-                }
-                if !PLAYING.load(Ordering::Relaxed) {
-                    break;
-                }
-                send(item.ev);
-            }
-            if !looping || !PLAYING.load(Ordering::Relaxed) {
-                break;
-            }
-        }
-        PLAYING.store(false, Ordering::Relaxed);
-        set_status("воспроизведение остановлено");
-    });
+    // Each playback gets a generation: a stale thread can never stop or
+    // double-inject into a newer one.
+    let token = PLAY_TOKEN.fetch_add(1, Ordering::Relaxed) + 1;
+    PLAYING.store(true, Ordering::Relaxed);
+    set_status(&format!("старт через 2 с… переключись в игру ({name})"));
+    std::thread::spawn(move || playback(list, token, name));
 }
 
 pub fn stop_play() {
+    PLAY_TOKEN.fetch_add(1, Ordering::Relaxed);
     PLAYING.store(false, Ordering::Relaxed);
 }
 
-fn send(ev: Ev) {
+fn playback(list: Vec<Timed>, token: u64, name: String) {
+    let alive = || PLAY_TOKEN.load(Ordering::Relaxed) == token;
+    let speed = SPEED_X100.load(Ordering::Relaxed) as f64 / 100.0;
+    let looping = LOOPING.load(Ordering::Relaxed);
+    // Give the user time to focus the game: clicking "Play" leaves the focus
+    // in our own window.
+    let mut held: Vec<Ev> = Vec::new();
+    wait_until(Instant::now(), Duration::from_secs(2), &alive);
+    'run: loop {
+        let start = Instant::now();
+        for item in &list {
+            if !alive() {
+                break 'run;
+            }
+            wait_until(
+                start,
+                Duration::from_millis((item.t as f64 / speed) as u64),
+                &alive,
+            );
+            if !alive() {
+                break 'run;
+            }
+            send_tracked(item.ev, &mut held);
+        }
+        if !looping || !alive() {
+            break;
+        }
+    }
+    // Never leave a key or button logically held, whatever ended the run.
+    for ev in held.iter().rev() {
+        match *ev {
+            Ev::Key { vk, .. } => send_key(vk, false),
+            Ev::Button { button, .. } => send_button(button, false),
+            Ev::Move { .. } => {}
+        }
+    }
+    if alive() {
+        PLAYING.store(false, Ordering::Relaxed);
+        set_status(&format!("воспроизведение завершено: {name}"));
+    }
+}
+
+fn send_tracked(ev: Ev, held: &mut Vec<Ev>) {
     match ev {
+        Ev::Key { vk, down } => {
+            if down {
+                held.push(Ev::Key { vk, down: true });
+            } else {
+                held.retain(|h| !matches!(h, Ev::Key { vk: k, .. } if *k == vk));
+            }
+            send_key(vk, down);
+        }
+        Ev::Button { button, down } => {
+            if down {
+                held.push(Ev::Button { button, down: true });
+            } else {
+                held.retain(|h| !matches!(h, Ev::Button { button: b, .. } if *b == button));
+            }
+            send_button(button, down);
+        }
         Ev::Move { dx, dy } => {
             send_mouse(dx, dy);
         }
-        Ev::Button { button, down } => send_button(button, down),
-        Ev::Key { vk, down } => send_key(vk, down),
+    }
+}
+
+/// Sleeps until `due` (measured from `start`), waking every few ms so a stop
+/// request is honoured immediately instead of after a long pause.
+fn wait_until(start: Instant, due: Duration, alive: &impl Fn() -> bool) {
+    while start.elapsed() < due {
+        if !alive() {
+            return;
+        }
+        let left = due - start.elapsed();
+        std::thread::sleep(left.min(Duration::from_millis(5)));
     }
 }
 
@@ -352,13 +415,29 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         if (info.flags & LLKHF_INJECTED).0 == 0 {
             let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            if down && info.vkCode == VK_F6 {
-                toggle_record();
-            } else if down && info.vkCode == VK_F8 {
-                stop_play();
-            } else if down && info.vkCode == VK_ESCAPE && is_playing() {
-                stop_play();
-            } else if RECORDING.load(Ordering::Relaxed) {
+            // Hotkeys are consumed entirely (their key-up too) and ignore
+            // autorepeat, so they never leak into a recording.
+            match info.vkCode {
+                VK_F6 => {
+                    if !down {
+                        F6_DOWN.store(false, Ordering::Relaxed);
+                    } else if !F6_DOWN.swap(true, Ordering::Relaxed) {
+                        toggle_record();
+                    }
+                    return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+                }
+                VK_F8 => {
+                    if !down {
+                        F8_DOWN.store(false, Ordering::Relaxed);
+                    } else if !F8_DOWN.swap(true, Ordering::Relaxed) {
+                        stop_play();
+                    }
+                    return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+                }
+                VK_ESCAPE if down && is_playing() => stop_play(),
+                _ => {}
+            }
+            if RECORDING.load(Ordering::Relaxed) {
                 push(Ev::Key {
                     vk: info.vkCode as u16,
                     down,
@@ -415,24 +494,32 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
     if res != 0 || size == 0 {
         return;
     }
-    let mut buf = vec![0u8; size as usize];
+    // RAWINPUT requires 4-byte alignment while Vec<u8> only guarantees 1,
+    // so the packet is read through u32 words.
+    let mut words = vec![0u32; (size as usize).div_ceil(4)];
     let read = unsafe {
         GetRawInputData(
             lparam.0,
             RID_INPUT,
-            buf.as_mut_ptr(),
+            words.as_mut_ptr() as *mut u8,
             &mut size,
             header_size,
         )
     };
-    if read == u32::MAX {
+    if read == u32::MAX || read as usize > words.len() * 4 {
         return;
     }
-    let packet = unsafe { &*(buf.as_ptr() as *const RawInputPacket) };
-    if packet.header.kind != RIM_TYPEMOUSE {
+    let packet = unsafe { &*(words.as_ptr() as *const RawInputPacket) };
+    if packet.header.kind != RIM_TYPEMOUSE
+        || (packet.header.size as usize)
+            < std::mem::size_of::<RawInputHeader>() + std::mem::size_of::<RawMouse>()
+    {
         return;
     }
     let mouse = unsafe { packet.data.mouse };
+    if mouse.flags & 0x01 != 0 {
+        return; // absolute coordinates (tablet, remote desktop)
+    }
     if mouse.last_x != 0 || mouse.last_y != 0 {
         push(Ev::Move {
             dx: mouse.last_x,
@@ -490,7 +577,12 @@ fn run_hooks() -> Result<(), String> {
             .map_err(|e| format!("mouse hook: {e}"))?;
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0);
+            // 0 = WM_QUIT, -1 = error; as_bool() treats -1 as "true".
+            if ret.0 == 0 || ret.0 == -1 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
