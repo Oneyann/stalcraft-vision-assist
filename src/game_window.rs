@@ -46,7 +46,7 @@ pub fn foreground_matches(needle: &str) -> bool {
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClientRect, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
-    IsWindowVisible,
+    IsWindow, IsWindowVisible,
 };
 
 /// Visible top-level windows with a non-empty title, excluding our own UI.
@@ -74,6 +74,9 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 }
 
 unsafe fn window_title(hwnd: HWND) -> Option<String> {
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return None;
+    }
     let len = unsafe { GetWindowTextLengthW(hwnd) };
     if len <= 0 {
         return None;
@@ -129,11 +132,17 @@ fn find_window(needle: &str) -> Option<HWND> {
 
 fn find_client_center(needle: &str) -> Option<(i32, i32)> {
     let hwnd = find_window(needle)?;
+    // Окно может исчезнуть между перечислением и вызовом API: проверяем,
+    // что оно ещё существует.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+    }
     let mut rect = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut rect).ok()?;
     }
-
     let mut point = POINT {
         x: (rect.left + rect.right) / 2,
         y: (rect.top + rect.bottom) / 2,
@@ -166,6 +175,11 @@ pub fn client_rect(needle: &str) -> Option<(i32, i32, u32, u32)> {
 
 fn find_client_rect(needle: &str) -> Option<(i32, i32, u32, u32)> {
     let hwnd = find_window(needle)?;
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+    }
     let mut rect = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut rect).ok()?;
