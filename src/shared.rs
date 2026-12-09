@@ -169,7 +169,7 @@ impl Default for Settings {
             max_detections: 50,
             class_count: 0,
             letterbox: true,
-            yolo_objectness: true,
+            yolo_objectness: false,
             min_box_height_percent: 2.0,
             max_box_height_percent: 80.0,
             min_box_aspect: 0.15,

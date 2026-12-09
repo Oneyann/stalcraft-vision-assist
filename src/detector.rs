@@ -777,20 +777,26 @@ fn decode_yolo(
     let cols = dims[dims.len() - 1];
     let mut detections = Vec::new();
 
+    // Objectness учитываем только когда пользователь явно указал количество
+    // классов (class_count > 0). При автоопределении (0) используем старую
+    // логику, иначе модель с 6 компонентами (xywh+conf+class) примет одну
+    // компоненту за классовую и слёжется на один класс.
+    let use_objectness = class_hint > 0 && yolo_objectness;
     if cols == 6 && looks_like_xyxy(data, rows) {
+        // Готовый XYXY-выход (x1, y1, x2, y2, confidence, class_id).
         for i in 0..rows {
             let det = &data[i * 6..i * 6 + 6];
             push_xyxy(&mut detections, det[0], det[1], det[2], det[3], det[4], det[5].round() as usize, conf_threshold);
         }
     } else if rows <= cols {
         // Feature-major: [components, anchors]
-        let (classes, objectness) = resolve_layout(rows, class_hint, yolo_objectness);
+        let (classes, objectness) = resolve_layout(rows, class_hint, use_objectness);
         if classes > 0 {
             decode_feature_major(data, rows, cols, classes, objectness, conf_threshold, &mut detections);
         }
     } else {
         // Prediction-major: [anchors, components]
-        let (classes, objectness) = resolve_layout(cols, class_hint, yolo_objectness);
+        let (classes, objectness) = resolve_layout(cols, class_hint, use_objectness);
         if classes > 0 {
             decode_prediction_major(data, rows, cols, classes, objectness, conf_threshold, &mut detections);
         }

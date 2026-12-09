@@ -942,7 +942,7 @@ impl eframe::App for App {
 
         // Publish the interface's working copy to the worker threads:
         // lock-free atomic swap, no per-tick cloning of the whole struct.
-        self.shared.settings.store_settings(self.settings.clone());
+        self.shared.store_settings(self.settings.clone());
         // Persist whenever something actually changed: debounced (sliders
         // change every frame) and atomic (a crash mid-write must not leave a
         // truncated config).
