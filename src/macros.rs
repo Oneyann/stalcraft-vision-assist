@@ -5,6 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::w;
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
+    RIDEV_INPUTSINK, RegisterRawInputDevices,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -19,63 +23,9 @@ const VK_F6: u32 = 0x75;
 const VK_F8: u32 = 0x77;
 const VK_ESCAPE: u32 = 0x1B;
 
-const RID_INPUT: u32 = 0x1000_0003;
-const RIDEV_INPUTSINK: u32 = 0x100;
-const RIM_TYPEMOUSE: u32 = 0;
-
 use crate::win_input::{send_button, send_key, send_mouse};
 
-#[repr(C)]
-struct RawInputDevice {
-    usage_page: u16,
-    usage: u16,
-    flags: u32,
-    target: isize,
-}
 
-#[repr(C)]
-struct RawInputHeader {
-    kind: u32,
-    size: u32,
-    device: isize,
-    wparam: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct RawMouse {
-    flags: u16,
-    _pad: u16,
-    buttons: u32,
-    raw_buttons: u32,
-    last_x: i32,
-    last_y: i32,
-    extra: u32,
-}
-
-#[repr(C)]
-union RawData {
-    mouse: RawMouse,
-    _padding: [u8; 64],
-}
-
-#[repr(C)]
-struct RawInputPacket {
-    header: RawInputHeader,
-    data: RawData,
-}
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetRawInputData(
-        raw: isize,
-        command: u32,
-        data: *mut u8,
-        size: *mut u32,
-        header_size: u32,
-    ) -> u32;
-    fn RegisterRawInputDevices(devices: *const RawInputDevice, count: u32, size: u32) -> i32;
-}
 
 #[derive(Clone, Copy, Debug)]
 enum Ev {
@@ -486,12 +436,18 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
     if !RECORDING.load(Ordering::Relaxed) {
         return;
     }
-    let header_size = std::mem::size_of::<RawInputHeader>() as u32;
+    let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
     let mut size = 0u32;
     let res = unsafe {
-        GetRawInputData(lparam.0, RID_INPUT, std::ptr::null_mut(), &mut size, header_size)
+        GetRawInputData(
+            HRAWINPUT(lparam.0 as *mut _),
+            RID_INPUT,
+            None,
+            &mut size,
+            header_size,
+        )
     };
-    if res != 0 || size == 0 {
+    if res == u32::MAX || size == 0 {
         return;
     }
     // RAWINPUT requires 4-byte alignment while Vec<u8> only guarantees 1,
@@ -499,9 +455,9 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
     let mut words = vec![0u32; (size as usize).div_ceil(4)];
     let read = unsafe {
         GetRawInputData(
-            lparam.0,
+            HRAWINPUT(lparam.0 as *mut _),
             RID_INPUT,
-            words.as_mut_ptr() as *mut u8,
+            Some(words.as_mut_ptr() as *mut std::ffi::c_void),
             &mut size,
             header_size,
         )
@@ -509,21 +465,22 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
     if read == u32::MAX || read as usize > words.len() * 4 {
         return;
     }
-    let packet = unsafe { &*(words.as_ptr() as *const RawInputPacket) };
-    if packet.header.kind != RIM_TYPEMOUSE
-        || (packet.header.size as usize)
-            < std::mem::size_of::<RawInputHeader>() + std::mem::size_of::<RawMouse>()
-    {
+    let packet = unsafe { &*(words.as_ptr() as *const RAWINPUT) };
+    if packet.header.dwType != RIM_TYPEMOUSE.0 {
+        return;
+    }
+    // `data` is a union: read the mouse member only when the size fits.
+    if (packet.header.dwSize as usize) < std::mem::size_of::<RAWINPUT>() {
         return;
     }
     let mouse = unsafe { packet.data.mouse };
-    if mouse.flags & 0x01 != 0 {
+    if mouse.usFlags.0 & 0x01 != 0 {
         return; // absolute coordinates (tablet, remote desktop)
     }
-    if mouse.last_x != 0 || mouse.last_y != 0 {
+    if mouse.lLastX != 0 || mouse.lLastY != 0 {
         push(Ev::Move {
-            dx: mouse.last_x,
-            dy: mouse.last_y,
+            dx: mouse.lLastX,
+            dy: mouse.lLastY,
         });
     }
 }
@@ -555,17 +512,13 @@ fn run_hooks() -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
 
-        let device = RawInputDevice {
-            usage_page: 1,
-            usage: 2, // mouse
-            flags: RIDEV_INPUTSINK, // receive even when another window is focused
-            target: hwnd.0 as isize,
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: 2, // mouse
+            dwFlags: RIDEV_INPUTSINK, // receive even when another window is focused
+            hwndTarget: hwnd,
         };
-        if RegisterRawInputDevices(
-            &device,
-            1,
-            std::mem::size_of::<RawInputDevice>() as u32,
-        ) == 0
+        if RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_err()
         {
             return Err("RegisterRawInputDevices".to_string());
         }

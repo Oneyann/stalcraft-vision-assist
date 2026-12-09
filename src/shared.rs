@@ -1,7 +1,9 @@
 // Shared state between the UI, capture, inference and aiming threads.
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use arc_swap::ArcSwap;
 
 /// Must match the eframe window title: the aim loop uses it to ignore input
 /// while the user is interacting with our own interface.
@@ -98,6 +100,10 @@ pub struct Settings {
     pub max_detections: usize,
     pub class_count: usize, // 0 = infer from the output tensor
     pub letterbox: bool,
+    // YOLOv5 outputs a per-box objectness score (5+nc layout). When on the
+    // detector multiplies class confidence by objectness; needed for models
+    // trained with the old Ultralytics head.
+    pub yolo_objectness: bool,
     // Reject false positives before they reach the aim loop or the overlay.
     pub min_box_height_percent: f32, // of the captured frame height
     pub max_box_height_percent: f32,
@@ -163,6 +169,7 @@ impl Default for Settings {
             max_detections: 50,
             class_count: 0,
             letterbox: true,
+            yolo_objectness: true,
             min_box_height_percent: 2.0,
             max_box_height_percent: 80.0,
             min_box_aspect: 0.15,
@@ -224,6 +231,7 @@ impl Settings {
         line!("max_detections", self.max_detections);
         line!("class_count", self.class_count);
         line!("letterbox", self.letterbox as u8);
+        line!("yolo_objectness", self.yolo_objectness as u8);
         line!("min_box_height_percent", self.min_box_height_percent);
         line!("max_box_height_percent", self.max_box_height_percent);
         line!("min_box_aspect", self.min_box_aspect);
@@ -301,6 +309,7 @@ impl Settings {
                 "max_detections" => self.max_detections = usize_of(value).unwrap_or(self.max_detections),
                 "class_count" => self.class_count = usize_of(value).unwrap_or(self.class_count),
                 "letterbox" => self.letterbox = bool_of(value),
+                "yolo_objectness" => self.yolo_objectness = bool_of(value),
                 "min_box_height_percent" => self.min_box_height_percent = f32_of(value).unwrap_or(self.min_box_height_percent),
                 "max_box_height_percent" => self.max_box_height_percent = f32_of(value).unwrap_or(self.max_box_height_percent),
                 "min_box_aspect" => self.min_box_aspect = f32_of(value).unwrap_or(self.min_box_aspect),
@@ -356,7 +365,7 @@ pub struct Stats {
     pub firing: bool,
     pub calibrated_sens: Option<(f32, f32)>, // one-shot handoff from the aim thread
     pub recoil_measured_px: Option<f32>, // view kick, px/s, from the detector
-    pub error_history: Vec<(f32, f32)>, // recent aim errors, for the graph
+    pub error_history: VecDeque<(f32, f32)>, // recent aim errors, for the graph
 }
 
 #[derive(Clone)]
@@ -411,7 +420,7 @@ impl<T> Default for Latest<T> {
 }
 
 pub struct Shared {
-    pub settings: RwLock<Settings>,
+    pub settings: ArcSwap<Settings>,
     pub detections: Mutex<Option<DetectionSet>>,
     pub preview: Mutex<Option<RawFrame>>,
     pub stats: Mutex<Stats>,
@@ -431,7 +440,7 @@ pub struct Shared {
 impl Shared {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            settings: RwLock::new(Settings::default()),
+            settings: ArcSwap::new(Arc::new(Settings::default())),
             detections: Mutex::new(None),
             preview: Mutex::new(None),
             stats: Mutex::new(Stats::default()),
@@ -453,8 +462,16 @@ impl Shared {
         self.exit.load(Ordering::Relaxed)
     }
 
-    pub fn settings_snapshot(&self) -> Settings {
-        self.settings.read().unwrap().clone()
+    /// Lock-free snapshot: cloning the returned `Arc` is just a refcount bump,
+    /// so the 1 kHz aim loop no longer copies the whole settings struct.
+    pub fn settings_snapshot(&self) -> Arc<Settings> {
+        Arc::clone(&*self.settings.load())
+    }
+
+    /// Publish a new settings instance from the UI thread. Cheap atomic swap;
+    /// workers pick it up on the next tick.
+    pub fn store_settings(&self, settings: Settings) {
+        self.settings.store(Arc::new(settings));
     }
 
     pub fn set_stats(&self, f: impl FnOnce(&mut Stats)) {

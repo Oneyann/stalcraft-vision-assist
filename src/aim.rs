@@ -260,7 +260,7 @@ fn run(shared: Arc<Shared>) {
                 s.aim_sent = (sent_before.0 as f32, sent_before.1 as f32);
                 s.aim_age_ms = age_ms as f32;
                 s.firing = firing;
-                s.error_history.push((err_x as f32, err_y as f32));
+                s.error_history.push_back((err_x as f32, err_y as f32));
                 if s.error_history.len() > 240 {
                     s.error_history.remove(0);
                 }
@@ -490,47 +490,102 @@ fn pick_target(
     best.map(|(_, _, x, y, class)| (x, y, class, set.published))
 }
 
-/// A short-lived track of one target box: filtered position plus a smoothed
-/// velocity, so the aim can lead a moving target instead of always chasing
-/// the frame that is already 60-80 ms old.
-struct Track {
-    x: f64,
-    y: f64,
-    raw_x: f64,
-    raw_y: f64,
-    vx: f64,
-    vy: f64,
-    class: usize,
-    last_seen: Instant,
+/// Constant-velocity Kalman filter (one per axis). Predicts position from
+/// velocity, then corrects with each detection. Gives a smoother position
+/// estimate and a usable velocity for lead without the EMA's lag/jitter
+/// trade-off.
+struct Kalman1d {
+    pos: f64,
+    vel: f64,
+    p11: f64, // var(position)
+    p12: f64, // cov(position, velocity)
+    p22: f64, // var(velocity)
+    q: f64,   // process noise (acceleration uncertainty)
+    r: f64,   // measurement noise
 }
 
 /// Never lead by more than this many pixels: a noisy jump must not fling the
 /// crosshair away from the target.
 const MAX_LEAD: f64 = 40.0;
 
+/// Process noise per second squared. Larger = trust the motion model less,
+/// follow detections more aggressively.
+const KALMAN_Q: f64 = 0.8;
+/// Measurement noise variance in px^2. Larger = smooth detections more.
+const KALMAN_R: f64 = 16.0;
+
+impl Kalman1d {
+    fn new(pos: f64) -> Self {
+        Self {
+            pos,
+            vel: 0.0,
+            p11: 10.0,
+            p12: 0.0,
+            p22: 1.0,
+            q: KALMAN_Q,
+            r: KALMAN_R,
+        }
+    }
+
+    /// Advance the state by `dt` seconds (motion model: position += velocity).
+    fn predict(&mut self, dt: f64) {
+        self.pos += self.vel * dt;
+        let dt2 = dt * dt;
+        let dt3 = dt2 * dt;
+        let p11 = self.p11 + 2.0 * dt * self.p12 + dt2 * self.p22 + dt3 / 3.0 * self.q;
+        let p12 = self.p12 + dt * self.p22 + dt2 / 2.0 * self.q;
+        let p22 = self.p22 + dt * self.q;
+        self.p11 = p11;
+        self.p12 = p12;
+        self.p22 = p22;
+    }
+
+    /// Fuse a measurement, returning the filtered position.
+    fn update(&mut self, measurement: f64) {
+        let innovation = measurement - self.pos;
+        let s = self.p11 + self.r;
+        let k0 = self.p11 / s;
+        let k1 = self.p12 / s;
+        self.pos += k0 * innovation;
+        self.vel += k1 * innovation;
+        // Joseph-form-ish covariance update (simplified, stable enough here).
+        self.p11 -= k0 * self.p11;
+        self.p12 -= k0 * self.p12;
+        self.p22 -= k1 * self.p12;
+        self.p11 = self.p11.max(0.01);
+        self.p22 = self.p22.max(0.001);
+    }
+}
+
+/// A short-lived track of one target box: Kalman-filtered position plus
+/// velocity, so the aim can lead a moving target instead of always chasing
+/// the frame that is already 60-80 ms old.
+struct Track {
+    x: Kalman1d,
+    y: Kalman1d,
+    class: usize,
+    last_seen: Instant,
+}
+
 impl Track {
     fn new(x: f32, y: f32, class: usize, now: Instant) -> Self {
         Self {
-            x: x as f64,
-            y: y as f64,
-            raw_x: x as f64,
-            raw_y: y as f64,
-            vx: 0.0,
-            vy: 0.0,
+            x: Kalman1d::new(x as f64),
+            y: Kalman1d::new(y as f64),
             class,
             last_seen: now,
         }
     }
 
     fn predict(&self, lead_seconds: f64) -> (f64, f64) {
-        let mut lx = self.vx * lead_seconds;
-        let mut ly = self.vy * lead_seconds;
+        let mut lx = self.x.vel * lead_seconds;
+        let mut ly = self.y.vel * lead_seconds;
         let len = lx.hypot(ly);
         if len > MAX_LEAD {
             lx *= MAX_LEAD / len;
             ly *= MAX_LEAD / len;
         }
-        (self.x + lx, self.y + ly)
+        (self.x.pos + lx, self.y.pos + ly)
     }
 
     fn update(&mut self, x: f32, y: f32, now: Instant) {
@@ -538,21 +593,10 @@ impl Track {
             .duration_since(self.last_seen)
             .as_secs_f64()
             .clamp(0.001, 0.5);
-        let vx = (x as f64 - self.raw_x) / dt;
-        let vy = (y as f64 - self.raw_y) / dt;
-        // Very slow velocity estimate: a single jittery detection must not
-        // turn into a large lead impulse. About 200 ms of averaging.
-        self.vx += 0.15 * (vx - self.vx);
-        self.vy += 0.15 * (vy - self.vy);
-        self.raw_x = x as f64;
-        self.raw_y = y as f64;
-        // Adaptive smoothing: small corrections are detector jitter and are
-        // smoothed hard, a real jump (fast strafe, re-acquired box) is
-        // followed quickly. This is smoother without adding lag.
-        let jump = (x as f64 - self.x).hypot(y as f64 - self.y);
-        let alpha = (0.35 + jump / 80.0).clamp(0.35, 0.9);
-        self.x += alpha * (x as f64 - self.x);
-        self.y += alpha * (y as f64 - self.y);
+        self.x.predict(dt);
+        self.y.predict(dt);
+        self.x.update(x as f64);
+        self.y.update(y as f64);
         self.last_seen = now;
     }
 }

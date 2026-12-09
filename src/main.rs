@@ -16,6 +16,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn main() -> eframe::Result {
+    // Режим perception-awareness: без этого Windows масштабирует окно
+    // при высоком DPI, и координаты прицела перестанут совпадать с экраном.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 780.0])
@@ -365,6 +370,10 @@ impl App {
                 });
                 ui.add(egui::Slider::new(&mut self.settings.detection_size, 160..=1280).text("Размер входа (если динамический)"));
                 ui.checkbox(&mut self.settings.letterbox, "Letterbox (сохранять пропорции, как при обучении YOLO)");
+                ui.checkbox(
+                    &mut self.settings.yolo_objectness,
+                    "YOLOv5 objectness (5+nc выход, умножать уверенность на obj)",
+                );
             });
             ui.separator();
             egui::CollapsingHeader::new("Фильтр ложных объектов")
@@ -931,8 +940,9 @@ impl eframe::App for App {
             }
         }
 
-        // Publish the interface's working copy to the worker threads.
-        *self.shared.settings.write().unwrap() = self.settings.clone();
+        // Publish the interface's working copy to the worker threads:
+        // lock-free atomic swap, no per-tick cloning of the whole struct.
+        self.shared.settings.store_settings(self.settings.clone());
         // Persist whenever something actually changed: debounced (sliders
         // change every frame) and atomic (a crash mid-write must not leave a
         // truncated config).

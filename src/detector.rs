@@ -475,6 +475,7 @@ fn infer(
             data,
             &dims,
             settings.class_count,
+            settings.yolo_objectness,
             settings.confidence,
             settings.nms,
             settings.max_detections,
@@ -764,6 +765,7 @@ fn decode_yolo(
     data: &[f32],
     dims: &[usize],
     class_hint: usize,
+    yolo_objectness: bool,
     conf_threshold: f32,
     nms_threshold: f32,
     max_detections: usize,
@@ -782,13 +784,13 @@ fn decode_yolo(
         }
     } else if rows <= cols {
         // Feature-major: [components, anchors]
-        let (classes, objectness) = resolve_layout(rows, class_hint, false);
+        let (classes, objectness) = resolve_layout(rows, class_hint, yolo_objectness);
         if classes > 0 {
             decode_feature_major(data, rows, cols, classes, objectness, conf_threshold, &mut detections);
         }
     } else {
         // Prediction-major: [anchors, components]
-        let (classes, objectness) = resolve_layout(cols, class_hint, false);
+        let (classes, objectness) = resolve_layout(cols, class_hint, yolo_objectness);
         if classes > 0 {
             decode_prediction_major(data, rows, cols, classes, objectness, conf_threshold, &mut detections);
         }
